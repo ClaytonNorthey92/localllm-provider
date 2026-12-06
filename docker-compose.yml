@@ -1,0 +1,103 @@
+name: localllm
+
+services:
+  ollama:
+    build:
+      context: .
+      args:
+        OLLAMA_VERSION: ${OLLAMA_VERSION:?set OLLAMA_VERSION in .env}
+        DISTROLESS_IMAGE: ${DISTROLESS_IMAGE:-gcr.io/distroless/cc-debian12:nonroot}
+        MODEL: ${MODEL:-qwen3.8:27b}
+    image: localllm/ollama:${OLLAMA_VERSION}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    ipc: private
+    pids_limit: 256
+    mem_limit: ${OLLAMA_MEM_LIMIT:-32g}
+    ulimits:
+      nofile: { soft: 4096, hard: 4096 }
+    # No ports, no volumes, no docker socket. Only reachable from cloudflared.
+    networks:
+      - llm_internal
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:?set CLOUDFLARED_VERSION in .env}
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --protocol
+      - quic
+      - --edge-ip-version
+      - "4"
+      - --metrics
+      - 127.0.0.1:2000
+      - run
+      - --token-file
+      - /run/secrets/tunnel_token
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ipc: private
+    pids_limit: 128
+    mem_limit: 256m
+    # File-based secrets are bind-mounted as-is: on the host the file must be
+    # owned by 65532 with mode 0400 (see README).
+    secrets:
+      - tunnel_token
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
+    networks:
+      - llm_internal
+      - tunnel_egress
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:2000", "ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  # No route to the outside world at all.
+  llm_internal:
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-llm-int
+      # No host address on the bridge (Docker Engine >= 28): the host cannot
+      # reach ollama, and ollama cannot reach services on the host.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+  # cloudflared's only path out. Locked to Cloudflare by firewall/tunnel-egress.sh.
+  tunnel_egress:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-tunnel
+      com.docker.network.bridge.enable_icc: "false"
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+
+secrets:
+  tunnel_token:
+    file: ./secrets/tunnel_token

@@ -1,0 +1,87 @@
+name: smoke-windows-wsl2
+
+# Same smoke test as smoke-linux.yml, on a GitHub-hosted Windows runner with
+# Linux containers on the WSL2 backend (Docker Engine inside a WSL2 distro).
+#
+# Docker Desktop is not supported on Windows Server (the runner OS), and the
+# runner's built-in Docker only runs Windows containers, so Docker Engine is
+# installed inside WSL2 instead. WSL2 relies on nested virtualization, which
+# GitHub does not officially support on hosted runners.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # ollama/ollama image tag. Keep in sync with smoke-linux.yml.
+  OLLAMA_VERSION: "0.40.17"
+  MODEL: "smollm2:135m"
+  OLLAMA_MEM_LIMIT: "4g"
+  CLOUDFLARED_VERSION: "2026.11.1"
+  DISTRO: Ubuntu-24.04
+  WSL_UTF8: "1"
+
+jobs:
+  smoke:
+    name: Windows Server 2022 (WSL2 + Docker Engine)
+    # windows-2025 runners only offer WSLv1; windows-2022 is used for WSL2.
+    runs-on: windows-2022
+    # Non-blocking until WSL2 on hosted runners proves reliable.
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up WSL2
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          wsl-shell-user: root
+          additional-packages: ca-certificates curl jq python3 iproute2
+
+      - name: Assert the distro runs on WSL2
+        shell: pwsh
+        run: |
+          wsl --version
+          $list = wsl --list --verbose | Out-String
+          Write-Output $list
+          $row = ($list -split "`r?`n") | Where-Object { $_ -match "\b$env:DISTRO\b" }
+          if (-not $row -or ($row -split '\s+' | Where-Object { $_ })[-1] -ne '2') {
+            Write-Output "::error::$env:DISTRO is not running on WSL version 2"
+            exit 1
+          }
+          $kernel = wsl -d $env:DISTRO -u root -- uname -r
+          Write-Output "WSL kernel: $kernel"
+          if ($kernel -notmatch 'microsoft-standard-WSL2') {
+            Write-Output "::error::unexpected kernel $kernel"
+            exit 1
+          }
+
+      - name: Install and start Docker Engine in WSL2
+        shell: wsl-bash_Ubuntu-24.04 {0}
+        run: bash ci/wsl-install-docker.sh
+
+      - name: Smoke test
+        shell: wsl-bash_Ubuntu-24.04 {0}
+        # GitHub env vars are not forwarded into WSL, so pass them explicitly.
+        # wsl-install-docker.sh is re-run in case the distro idled out and
+        # dockerd stopped between steps (it skips the install if done).
+        run: |
+          bash ci/wsl-install-docker.sh
+          OLLAMA_VERSION='${{ env.OLLAMA_VERSION }}' \
+          MODEL='${{ env.MODEL }}' \
+          OLLAMA_MEM_LIMIT='${{ env.OLLAMA_MEM_LIMIT }}' \
+          CLOUDFLARED_VERSION='${{ env.CLOUDFLARED_VERSION }}' \
+            bash ci/smoke-test.sh

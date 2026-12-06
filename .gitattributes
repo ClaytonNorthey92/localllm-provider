@@ -1,0 +1,4 @@
+# Keep LF endings on Windows checkouts so the scripts run inside WSL.
+*.sh  text eol=lf
+*.yml text eol=lf
+Dockerfile text eol=lf

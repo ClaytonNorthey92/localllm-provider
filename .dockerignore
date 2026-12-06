@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+secrets/
+firewall/
+*.md
+LICENSE
+docker-compose.yml
+.github/
+ci/
+.gitattributes

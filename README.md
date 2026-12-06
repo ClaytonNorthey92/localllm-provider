@@ -1,1 +1,214 @@
 # localllm-provider
+
+Hardened home server serving `qwen3.8:27b` through [Ollama](https://ollama.com) on an NVIDIA GPU. It is reachable **only** through a Cloudflare Tunnel.
+
+```
+Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ── cloudflared ──► ollama:11434
+                                          [br-tunnel: firewalled]   [br-llm-int: no internet]
+```
+
+## Security model
+
+| Control | Where |
+|---|---|
+| Non-root (uid 65532), distroless image: no shell, no package manager, no setuid binaries | `Dockerfile` |
+| Model baked into the image, root-owned and read-only; Ollama needs no network at runtime | `Dockerfile` |
+| Ollama cloud features (remote `:cloud` models, web search) disabled with `OLLAMA_NO_CLOUD=1` | `Dockerfile` |
+| Read-only root filesystem, only a small `noexec` tmpfs at `/tmp` | `docker-compose.yml` |
+| All capabilities dropped, `no-new-privileges`, default seccomp, pid/memory limits | `docker-compose.yml` |
+| No published ports, no volumes, no Docker socket | `docker-compose.yml` |
+| Ollama only on an `internal` network with `gateway_mode_ipv4: isolated`: no route out and no host address on the bridge, so it can reach neither the internet nor the host, and the host can't reach it; only cloudflared can | `docker-compose.yml` |
+| cloudflared egress limited to Cloudflare tunnel IPs (7844) + DNS; host and LAN unreachable | `firewall/tunnel-egress.sh` |
+| Authentication in front of the API | **Cloudflare Access (you must configure this)** |
+| Only inference endpoints exposed; model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`) blocked | **Cloudflare WAF rule (you must configure this)** |
+
+> **Ollama has no authentication.** The tunnel hides your IP but does not stop anyone who finds the hostname. Put a Cloudflare Access policy on the hostname (a service token for API clients, or an identity policy).
+
+## Prerequisites
+
+- Linux host with NVIDIA driver, Docker Engine 28+ (for the isolated gateway mode) + Compose v2, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+- Docker using the iptables (or iptables-nft) firewall backend, so the `DOCKER-USER` chain exists
+- A Cloudflare account with a domain
+
+## Setup
+
+1. **Configure versions.**
+   ```sh
+   cp .env.example .env
+   # set OLLAMA_VERSION and CLOUDFLARED_VERSION (cloudflared >= 2025.4.0)
+   ```
+   Confirm the model tag exists at https://ollama.com/library before building.
+
+2. **Create the tunnel.** In Cloudflare Zero Trust go to *Networks → Tunnels → Create tunnel (cloudflared)*. Add a public hostname, e.g. `llm.example.com`, with service `http://ollama:11434`. Copy the tunnel token.
+
+3. **Protect the hostname with Access.** Go to *Access → Applications → Self-hosted*, select `llm.example.com`, and add a policy. For API clients, create a *Service Token* and use a `Service Auth` policy.
+
+   **Then allow only the inference endpoints.** Ollama has no authentication of its own, so anyone who gets past Access can use every API endpoint, including model management. In the Cloudflare dashboard, go to your domain → *Security → WAF → Custom rules → Create rule*, choose *Edit expression*, set the action to **Block**, and use:
+   ```
+   (http.host eq "llm.example.com" and not (
+     http.request.uri.path in {"/api/generate" "/api/chat" "/api/embed" "/api/tags" "/api/show" "/api/version"}
+     or starts_with(http.request.uri.path, "/v1/")
+   ))
+   ```
+   Check it: `curl -i https://llm.example.com/api/pull` (with your Access headers) should return 403 from Cloudflare.
+
+4. **Store the token.** It must be readable by the container user (uid 65532) and nobody else:
+   ```sh
+   mkdir -p secrets
+   printf '%s' '<TUNNEL_TOKEN>' > secrets/tunnel_token
+   sudo chown 65532:65532 secrets/tunnel_token
+   sudo chmod 0400 secrets/tunnel_token
+   ```
+
+5. **Build.** Pulling the model needs network access at build time. The image will be about 17 GB or more.
+   ```sh
+   docker compose build
+   ```
+
+6. **Apply the egress firewall before starting the containers**, so cloudflared is never unrestricted:
+   ```sh
+   sudo ./firewall/tunnel-egress.sh apply
+   ```
+   To make it persistent, install the systemd unit documented at the bottom of the script.
+
+7. **Start.**
+   ```sh
+   docker compose up -d
+   ```
+
+## Using it
+
+```sh
+curl https://llm.example.com/api/generate \
+  -H "CF-Access-Client-Id: <id>" \
+  -H "CF-Access-Client-Secret: <secret>" \
+  -d '{"model":"qwen3.8:27b","prompt":"hello","stream":false}'
+```
+
+Ollama's OpenAI-compatible API is at `https://llm.example.com/v1/`.
+
+## Running on a Windows home computer
+
+The same stack runs on Windows 10/11 with Docker Desktop, using Linux containers on the WSL2 backend. An NVIDIA GPU is passed through to the container by WSL2; no NVIDIA Container Toolkit is installed on Windows.
+
+> **Weaker isolation than Linux.** `firewall/tunnel-egress.sh` cannot run here: Docker's iptables rules live inside Docker Desktop's VM, not on Windows. So cloudflared's egress is **not** restricted to Cloudflare, and it can reach your LAN. Ollama itself is still on the `internal` network with no route out. If that matters to you, use a Linux host.
+
+### Prerequisites
+
+- Windows 10 22H2 or Windows 11, with virtualization enabled in the BIOS/UEFI
+- WSL2: `wsl --install` in an admin PowerShell, then `wsl --update`
+- The current NVIDIA Game Ready or Studio driver for Windows. Do **not** install a Linux NVIDIA driver inside WSL.
+- [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) with *Settings → General → Use the WSL 2 based engine* enabled, running Linux containers (the default)
+- [Git for Windows](https://git-scm.com/download/win). `.gitattributes` keeps Unix line endings on the files that need them.
+
+### Setup (PowerShell)
+
+1. **Give WSL2 enough memory.** Docker Desktop's VM gets half your RAM by default, and the model needs more than `OLLAMA_MEM_LIMIT` (32g by default). Create or edit `%UserProfile%\.wslconfig`:
+   ```ini
+   [wsl2]
+   memory=40GB
+   ```
+   Then run `wsl --shutdown` and restart Docker Desktop. If you have less RAM, lower `OLLAMA_MEM_LIMIT` in `.env` to fit.
+
+2. **Check that containers can see the GPU** (this is the check from Docker's GPU docs):
+   ```powershell
+   docker run --rm --gpus=all nvcr.io/nvidia/k8s/cuda-sample:nbody nbody -gpu -benchmark
+   ```
+
+3. **Configure versions and create the tunnel.** Follow steps 1–3 of [Setup](#setup) above (`Copy-Item .env.example .env`, then edit `.env`).
+
+4. **Store the tunnel token.** `chown`/`chmod` don't apply to Windows files, so limit access with an ACL instead. The container reads the file through Docker Desktop, which runs as your user.
+   ```powershell
+   New-Item -ItemType Directory -Force secrets | Out-Null
+   Set-Content -NoNewline -Encoding ascii secrets\tunnel_token '<TUNNEL_TOKEN>'
+   icacls secrets\tunnel_token /inheritance:r /grant:r "$($env:USERNAME):R"
+   ```
+
+5. **Build and start.** Skip the firewall step; it is Linux-only.
+   ```powershell
+   docker compose build
+   docker compose up -d
+   ```
+
+### Checking it on Windows
+
+```powershell
+# Ask it something (runs the client inside the container; no ports are published)
+docker compose exec ollama /usr/bin/ollama run qwen3.8:27b hello
+
+# Then check where the model is loaded: PROCESSOR should say "100% GPU"
+docker compose exec ollama /usr/bin/ollama ps
+```
+
+If `ollama ps` shows `CPU`, the distroless image did not find the GPU libraries. Under WSL2 these come from `/usr/lib/wsl/lib`. See the GPU item under [Troubleshooting](#troubleshooting).
+
+## Verifying the hardening
+
+```sh
+# Non-root, read-only, no caps
+docker inspect localllm-ollama-1 --format '{{.Config.User}} ro={{.HostConfig.ReadonlyRootfs}} caps={{.HostConfig.CapDrop}} sec={{.HostConfig.SecurityOpt}}'
+
+# No shell in the image (should fail)
+docker compose exec ollama sh
+
+# GPU in use
+docker compose logs ollama | grep -i cuda
+docker compose exec ollama ollama ps
+
+# Ollama has no egress (should time out / fail)
+docker run --rm --network container:localllm-ollama-1 curlimages/curl -m5 https://example.com
+
+# The isolated bridge has no host address (no output)
+ip -4 addr show dev br-llm-int | grep inet
+
+# The host cannot reach ollama (should time out / fail)
+curl -m5 "http://$(docker inspect -f '{{(index .NetworkSettings.Networks "localllm_llm_internal").IPAddress}}' localllm-ollama-1):11434/"
+
+# Ollama cannot reach the host (should time out / fail)
+docker run --rm --network container:localllm-ollama-1 curlimages/curl -m5 http://<host-lan-ip>
+
+# cloudflared cannot reach the internet or LAN (should fail)
+docker run --rm --network container:localllm-cloudflared-1 curlimages/curl -m5 https://example.com
+docker run --rm --network container:localllm-cloudflared-1 curlimages/curl -m5 http://<host-lan-ip>
+
+# Nothing listening on the host
+ss -ltnp | grep 11434   # no output
+
+# Request without Access headers is rejected (403 / redirect to login)
+curl -i https://llm.example.com/api/tags
+```
+
+## CI
+
+Two GitHub Actions workflows build the hardened image with a small model (`smollm2:135m`), start it with the hardened compose config, send `hello` to `/api/generate`, and fail unless a non-empty response comes back. They also check the container's user, read-only rootfs, dropped capabilities, `no-new-privileges` and that no ports are published, and they test network isolation:
+
+- the `br-llm-int` bridge has no host address;
+- the host can't reach Ollama's container IP;
+- Ollama can't reach a listener on any of the host's addresses (a control first proves the listener is reachable from an ordinary container);
+- Ollama can't reach the internet, and external DNS names don't resolve from inside it (no DNS leak);
+- `OLLAMA_NO_CLOUD=1` is set;
+- cloudflared, started with the production command line but a fake token and no egress network, listens only on its own loopback, and none of its ports are reachable from Ollama. A control first confirms its metrics server is up.
+
+| Workflow | Runner | Docker |
+|---|---|---|
+| `.github/workflows/smoke-linux.yml` | `ubuntu-24.04` | Docker Engine |
+| `.github/workflows/smoke-windows-wsl2.yml` | `windows-2022` (non-blocking) | Docker Engine inside a WSL2 Ubuntu distro (Linux containers on the WSL2 backend) |
+
+Both run on the CPU. `ci/compose.ci.yml` removes the GPU reservation and starts cloudflared only for the listener test, with a randomly generated fake token and no egress network; all other hardening is unchanged. The Windows job relies on nested virtualization, which GitHub doesn't officially support on hosted runners.
+
+Run the same test locally with Docker Engine:
+
+```sh
+OLLAMA_VERSION=0.40.17 bash ci/smoke-test.sh
+```
+
+## Troubleshooting
+
+- **GPU not detected in the distroless image:** the NVIDIA toolkit injects `libcuda` from the host, and some setups don't find it in distroless. Fallback: change the final stage to `FROM ollama/ollama:${OLLAMA_VERSION}`. Then remove `apt`/`dpkg`/`sh`/`bash`, strip setuid bits (`find / -xdev -perm /6000 -exec chmod a-s {} +`) and create a `nologin` user.
+- **Tunnel won't connect:** check `dmesg | grep tunnel-egress-drop` for blocked destinations. Cloudflare occasionally documents new edge ranges.
+- **Updating the model or Ollama:** bump `.env`, then `docker compose build --pull && docker compose up -d`.
+
+## Optional further hardening
+
+- Run Docker rootless, or enable `userns-remap` in `/etc/docker/daemon.json`, so container uids don't map to host uids. Both need extra NVIDIA toolkit configuration (`no-cgroups = true` for rootless).
+- Pin `DISTROLESS_IMAGE` and both base images by `@sha256:` digest.
