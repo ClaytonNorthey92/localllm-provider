@@ -168,10 +168,28 @@ echo "ok: control: cloudflared metrics answering on its loopback"
 # /proc/net/tcp{,6}: field 2 is local addr:port (hex), field 4 state (0A = LISTEN).
 listeners="$(docker run --rm --network "container:${cf_cid}" "$BUSYBOX_IMAGE" \
   sh -c 'cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null; true' | awk '$4 == "0A" { print $2 }')"
-echo "cloudflared TCP listeners (hex addr:port):"; echo "$listeners"
-bad="$(echo "$listeners" | grep -v -e '^0100007F:' -e '^00000000000000000000000001000000:' | grep . || true)"
+# Readable form of a /proc/net/tcp IPv4 entry (little-endian hex), else as-is.
+fmt_listener() {
+  local a=${1%%:*} p=$((16#${1##*:}))
+  if [[ ${#a} -eq 8 ]]; then
+    echo "$((16#${a:6:2})).$((16#${a:4:2})).$((16#${a:2:2})).$((16#${a:0:2})):${p}"
+  else
+    echo "[${a}]:${p}"
+  fi
+}
+echo "TCP listeners in cloudflared's network namespace:"
+while read -r l; do [[ -n "$l" ]] && echo "  $(fmt_listener "$l")"; done <<<"$listeners"
+# Allowed: 127.0.0.0/8 (first octet 7F is the last hex byte; this includes
+# Docker's embedded DNS on 127.0.0.11), ::1, and IPv4-mapped ::ffff:127.x.
+bad="$(echo "$listeners" | grep -v -E \
+  -e '^[0-9A-F]{6}7F:' \
+  -e '^00000000000000000000000001000000:' \
+  -e '^0000000000000000FFFF0000[0-9A-F]{6}7F:' | grep . || true)"
 if [[ -n "$bad" ]]; then
-  echo "::error::cloudflared listens on a non-loopback address: ${bad}"; exit 1
+  while read -r l; do
+    [[ -n "$l" ]] && echo "::error::cloudflared listens on a non-loopback address: $(fmt_listener "$l")"
+  done <<<"$bad"
+  exit 1
 fi
 echo "ok: cloudflared listens only on loopback"
 
