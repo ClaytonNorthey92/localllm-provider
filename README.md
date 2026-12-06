@@ -21,6 +21,7 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
 | cloudflared egress limited to Cloudflare tunnel IPs (7844) + DNS; host and LAN unreachable | `firewall/tunnel-egress.sh` |
 | Authentication in front of the API | **Cloudflare Access (you must configure this)** |
 | Only inference endpoints exposed; model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`) blocked | **Cloudflare WAF rule (you must configure this)** |
+| Optional client IP allowlist | **Cloudflare Access policy or WAF rule (optional, see Setup step 3)** |
 
 > **Ollama has no authentication.** The tunnel hides your IP but does not stop anyone who finds the hostname. Put a Cloudflare Access policy on the hostname (a service token for API clients, or an identity policy).
 
@@ -35,7 +36,7 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
 1. **Configure versions.**
    ```sh
    cp .env.example .env
-   # set OLLAMA_VERSION and CLOUDFLARED_VERSION (cloudflared >= 2025.4.0)
+   # versions are pinned by tag + sha256 digest; to upgrade, change both (see comments in the file)
    ```
    Confirm the model tag exists at https://ollama.com/library before building.
 
@@ -51,6 +52,21 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
    ))
    ```
    Check it: `curl -i https://llm.example.com/api/pull` (with your Access headers) should return 403 from Cloudflare.
+
+   **Optionally, allow only your own IP addresses.** cloudflared accepts no incoming connections (it dials out to Cloudflare), so a firewall on this server can't filter clients. Their traffic never reaches it directly. Filter at Cloudflare instead, where requests arrive. Pick one of these:
+
+   - **In the Access policy (recommended):** under *Access → Applications → `llm.example.com` → Policies*, edit your policy and add a **Require** rule with the selector *IP ranges*, for example `203.0.113.10/32` and `2001:db8:1234::/48`. *Require* means a request needs a valid service token **and** an allowed IP.
+   - **As a WAF rule:** under *Security → WAF → Custom rules*, add a **Block** rule:
+     ```
+     (http.host eq "llm.example.com" and not ip.src in {203.0.113.10 198.51.100.0/24 2001:db8:1234::/48})
+     ```
+     To manage addresses in one place, create an IP list under *Manage Account → Configurations → Lists* (for example `llm_clients`) and use `not ip.src in $llm_clients` instead.
+
+   Things to watch:
+   - Include your **IPv6** prefix as well as your IPv4 address. Most home connections use IPv6 when they can, and requests from a missing range are blocked.
+   - Home IPs change. When yours does, you'll get 403s until you update the list.
+
+   Check it from a network that isn't on the list, such as a phone hotspot: `curl -i https://llm.example.com/api/tags` should return 403.
 
 4. **Store the token.** It must be readable by the container user (uid 65532) and nobody else:
    ```sh
@@ -199,7 +215,7 @@ Both run on the CPU. `ci/compose.ci.yml` removes the GPU reservation and starts 
 Run the same test locally with Docker Engine:
 
 ```sh
-OLLAMA_VERSION=0.40.17 bash ci/smoke-test.sh
+bash ci/smoke-test.sh   # versions and digests come from .env.example
 ```
 
 ## Troubleshooting
