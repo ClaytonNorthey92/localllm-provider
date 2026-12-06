@@ -1,0 +1,37 @@
+name: smoke-linux
+
+# Build the hardened Ollama image with a small model, run it with the hardened
+# compose config, and check that it answers a "hello" prompt. CPU only.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # ollama/ollama image tag. Keep in sync with smoke-windows-wsl2.yml.
+  OLLAMA_VERSION: "0.40.17"
+  MODEL: "smollm2:135m"
+  OLLAMA_MEM_LIMIT: "4g"
+  CLOUDFLARED_VERSION: "2026.11.1"
+
+jobs:
+  smoke:
+    name: Ubuntu 24.04 (Docker Engine)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Smoke test
+        run: bash ci/smoke-test.sh

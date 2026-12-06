@@ -1,0 +1,30 @@
+# CI override for the smoke tests (see .github/workflows/smoke-*.yml).
+# Everything not listed here (non-root user, read-only rootfs, dropped caps,
+# no-new-privileges, noexec tmpfs, internal-only network, no published ports,
+# cloudflared's command line) is inherited unchanged from docker-compose.yml.
+services:
+  ollama:
+    # CI runners have no GPU: drop the NVIDIA device reservation.
+    deploy: !reset {}
+
+  cloudflared:
+    # Started only by the listener test in ci/smoke-test.sh (--profile tunnel).
+    profiles: ["tunnel"]
+    # CI uses a fake, randomly generated token. Keep cloudflared off the
+    # egress network so it never contacts Cloudflare.
+    networks: !override
+      - llm_internal
+    # Without a route out, edge discovery (a DNS SRV lookup) fails and
+    # cloudflared exits. Give it a static, never-routed edge address
+    # (TEST-NET-1) so it skips DNS and keeps retrying the connection instead,
+    # which keeps it running for the listener test. Env vars, not flags, so
+    # the command line stays identical to production.
+    environment:
+      TUNNEL_EDGE: "192.0.2.1:7844"
+      TUNNEL_RETRIES: "1000"
+    # If it exits anyway, fail the test clearly instead of restart-looping.
+    restart: "no"
+
+secrets:
+  tunnel_token:
+    file: ${CI_TUNNEL_TOKEN_FILE:?set by ci/smoke-test.sh}
