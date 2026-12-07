@@ -30,8 +30,7 @@ services:
         max-file: "1"
     ulimits:
       nofile: { soft: 4096, hard: 4096 }
-    # No ports, no volumes, no docker socket. Only reachable on llm_internal
-    # (keepalive, which the tunnel hostname points at, and cloudflared).
+    # No ports, no volumes, no docker socket. Only reachable from cloudflared.
     networks:
       - llm_internal
     deploy:
@@ -41,43 +40,6 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    restart: unless-stopped
-
-  # Reverse proxy in front of ollama: the tunnel hostname points here
-  # (http://keepalive:8080). Slow non-streaming responses get a space every
-  # KEEPALIVE_INTERVAL so Cloudflare's ~100s origin timeout (524) never fires.
-  # Everything else passes through unchanged. See keepalive/main.go.
-  keepalive:
-    build:
-      context: ./keepalive
-      args:
-        GO_IMAGE: ${GO_IMAGE:?set GO_IMAGE in .env}
-        DISTROLESS_STATIC_IMAGE: ${DISTROLESS_STATIC_IMAGE:?set DISTROLESS_STATIC_IMAGE in .env}
-    image: localllm/keepalive:local
-    environment:
-      KEEPALIVE_UPSTREAM: http://ollama:11434
-      KEEPALIVE_INTERVAL: ${KEEPALIVE_INTERVAL:-20s}
-    user: "65532:65532"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    ipc: private
-    pids_limit: 64
-    # Request bodies (up to 64 MB each, e.g. base64 images) are buffered.
-    mem_limit: 512m
-    # At most 1 MB of logs (one file, no rotated copies).
-    logging:
-      driver: json-file
-      options:
-        max-size: "1m"
-        max-file: "1"
-    # No ports, no volumes. Same internal-only network as ollama.
-    networks:
-      - llm_internal
-    depends_on:
-      ollama:
-        condition: service_healthy
     restart: unless-stopped
 
   cloudflared:
@@ -125,7 +87,7 @@ services:
       retries: 3
       start_period: 20s
     depends_on:
-      keepalive:
+      ollama:
         condition: service_healthy
     restart: unless-stopped
 
