@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Keep-alive proxy between cloudflared and Ollama (see main.go).
+# Keep-alive (and, for vLLM, model-routing) proxy between cloudflared and the model server(s) (see main.go).
 #   - Static Go binary, standard library only (no third-party modules).
 #   - Unit tests are not run here; CI runs them (ci/keepalive-test.sh).
 #   - Final image is distroless static: no shell, no libc, runs as 65532.
@@ -17,7 +17,7 @@ RUN go build -ldflags='-s -w' -o /out/keepalive .
 
 FROM ${DISTROLESS_STATIC_IMAGE} AS final
 LABEL org.opencontainers.image.title="localllm-keepalive" \
-      org.opencontainers.image.description="Pads slow non-streaming Ollama responses so Cloudflare doesn't time them out"
+      org.opencontainers.image.description="Pads slow non-streaming Ollama/vLLM responses so Cloudflare doesn't time them out; routes vLLM requests by model"
 COPY --from=build --chown=0:0 --chmod=0555 /out/keepalive /keepalive
 USER 65532:65532
 EXPOSE 8080

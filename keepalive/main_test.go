@@ -276,3 +276,227 @@ func TestWantsPadding(t *testing.T) {
 		}
 	}
 }
+
+// fakeVLLM answers every request with a JSON body naming itself, and serves
+// /v1/models with the given model ids.
+func fakeVLLM(t *testing.T, name string, models ...string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			data := make([]map[string]string, 0, len(models))
+			for _, m := range models {
+				data = append(data, map[string]string{"id": m, "object": "model"})
+			}
+			json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		json.NewEncoder(w).Encode(map[string]string{"server": name, "path": r.URL.Path, "body": string(b)})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func routedProxy(t *testing.T, def string, routes string) *httptest.Server {
+	t.Helper()
+	u, err := url.Parse(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := parseRoutes(routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(newRoutingHandler(u, r, testInterval))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func get(t *testing.T, u string) (*http.Response, string) {
+	t.Helper()
+	resp, err := http.Get(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, string(b)
+}
+
+func servedBy(t *testing.T, body string) string {
+	t.Helper()
+	var v struct {
+		Server string `json:"server"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &v); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	return v.Server
+}
+
+func TestRoutesByModel(t *testing.T) {
+	a := fakeVLLM(t, "a", "qwen")
+	b := fakeVLLM(t, "b", "llama")
+	px := routedProxy(t, a.URL, "qwen="+a.URL+", llama="+b.URL)
+
+	for _, c := range []struct{ path, body, want string }{
+		{"/v1/chat/completions", `{"model":"qwen","messages":[]}`, "a"},
+		{"/v1/chat/completions", `{"model":"llama","messages":[]}`, "b"},
+		{"/v1/completions", `{"model":"llama","prompt":"hi","stream":true}`, "b"},
+		{"/v1/embeddings", `{"model":"llama","input":"x"}`, "b"},
+		// No model: default upstream.
+		{"/v1/chat/completions", `{"messages":[]}`, "a"},
+		// Not an inference path: default upstream, body not inspected.
+		{"/tokenize", `{"model":"llama","prompt":"x"}`, "a"},
+	} {
+		resp, body := post(t, px.URL, c.path, c.body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s: status %d", c.path, c.body, resp.StatusCode)
+		}
+		if got := servedBy(t, body); got != c.want {
+			t.Errorf("%s %s: served by %q, want %q", c.path, c.body, got, c.want)
+		}
+	}
+}
+
+func TestRoutedSlowRequestIsPadded(t *testing.T) {
+	a := fakeVLLM(t, "a", "qwen")
+	slow, got := fakeOllama(t, 3*testInterval, http.StatusOK, `{"server":"slow"}`)
+	px := routedProxy(t, a.URL, "qwen="+a.URL+" big="+slow.URL)
+
+	req := `{"model":"big","messages":[]}`
+	resp, body := post(t, px.URL, "/v1/chat/completions", req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if !strings.HasPrefix(body, " ") {
+		t.Fatalf("body %q not padded", body)
+	}
+	if servedBy(t, body) != "slow" {
+		t.Fatalf("body %q not from the routed upstream", body)
+	}
+	if g := <-got; g != req {
+		t.Fatalf("upstream got body %q, want %q", g, req)
+	}
+}
+
+func TestUnknownModelIs404(t *testing.T) {
+	a := fakeVLLM(t, "a", "qwen")
+	px := routedProxy(t, a.URL, "qwen="+a.URL)
+
+	resp, body := post(t, px.URL, "/v1/chat/completions", `{"model":"nope","messages":[]}`)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	var v struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    int    `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	if v.Error.Code != 404 || !strings.Contains(v.Error.Message, "nope") {
+		t.Fatalf("error = %+v", v.Error)
+	}
+}
+
+func TestWithoutRoutesModelIsIgnored(t *testing.T) {
+	a := fakeVLLM(t, "a")
+	px := proxyTo(t, a.URL)
+
+	resp, body := post(t, px.URL, "/v1/chat/completions", `{"model":"anything","messages":[]}`)
+	if resp.StatusCode != http.StatusOK || servedBy(t, body) != "a" {
+		t.Fatalf("status %d, body %q", resp.StatusCode, body)
+	}
+	// /v1/models is passed through, not merged.
+	resp, body = get(t, px.URL+"/v1/models")
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"data":[]`) {
+		t.Fatalf("status %d, body %q", resp.StatusCode, body)
+	}
+}
+
+func TestModelsAreMerged(t *testing.T) {
+	a := fakeVLLM(t, "a", "qwen")
+	b := fakeVLLM(t, "b", "llama", "llama-alias")
+	// Two names on one upstream must not list its models twice.
+	px := routedProxy(t, a.URL, "qwen="+a.URL+" llama="+b.URL+" llama-alias="+b.URL)
+
+	resp, body := get(t, px.URL+"/v1/models")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body %q", resp.StatusCode, body)
+	}
+	var list struct {
+		Object string `json:"object"`
+		Data   []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	var ids []string
+	for _, d := range list.Data {
+		ids = append(ids, d.ID)
+	}
+	// Route-name order: llama, llama-alias (same upstream, skipped), qwen.
+	if list.Object != "list" || strings.Join(ids, ",") != "llama,llama-alias,qwen" {
+		t.Fatalf("object %q, ids %v", list.Object, ids)
+	}
+}
+
+func TestModelsMergeFailsIfAnUpstreamIsDown(t *testing.T) {
+	a := fakeVLLM(t, "a", "qwen")
+	down := httptest.NewServer(http.NotFoundHandler())
+	addr := down.URL
+	down.Close()
+	px := routedProxy(t, a.URL, "qwen="+a.URL+" gone="+addr)
+
+	resp, body := get(t, px.URL+"/v1/models")
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	if !json.Valid([]byte(body)) {
+		t.Fatalf("body is not JSON: %q", body)
+	}
+}
+
+func TestParseRoutes(t *testing.T) {
+	r, err := parseRoutes("")
+	if err != nil || len(r) != 0 {
+		t.Fatalf("empty: %v, %v", r, err)
+	}
+	r, err = parseRoutes(" a=http://vllm-a:8000,b=http://vllm-b:8000\n c=https://x/y ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r) != 3 || r["a"].Host != "vllm-a:8000" || r["c"].Path != "/y" {
+		t.Fatalf("routes = %v", r)
+	}
+	for _, bad := range []string{
+		"a",
+		"=http://x:1",
+		"a=",
+		"a=vllm-a:8000",
+		"a=ftp://x",
+		"a=http://",
+		"a=http://x:1 a=http://y:1",
+	} {
+		if _, err := parseRoutes(bad); err == nil {
+			t.Errorf("parseRoutes(%q): want error", bad)
+		}
+	}
+}
+
+func TestInspectReadsModel(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m","stream":true}`))
+	pad, model, err := inspect(httptest.NewRecorder(), r)
+	if err != nil || pad || model != "m" {
+		t.Fatalf("pad %v, model %q, err %v", pad, model, err)
+	}
+}

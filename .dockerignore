@@ -11,3 +11,5 @@ docker-compose.yml
 ci/
 .gitattributes
 keepalive/
+docker-compose.vllm.yml
+vllm/

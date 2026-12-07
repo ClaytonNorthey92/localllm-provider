@@ -1,22 +1,31 @@
-// keepalive is a small reverse proxy between cloudflared and Ollama.
+// keepalive is a small reverse proxy between cloudflared and the model server
+// (Ollama, or one or more vLLM servers).
 //
 // Cloudflare drops a request (524) when the origin sends no bytes for about
 // 100s. A non-streaming request to a large model can take longer than that
-// before Ollama writes anything. For such requests, if Ollama hasn't answered
+// before the server writes anything. For such requests, if it hasn't answered
 // within KEEPALIVE_INTERVAL, this proxy commits a 200 response with a JSON
 // content type and writes a single space every KEEPALIVE_INTERVAL until the
 // real body is ready. Leading whitespace is valid JSON, so clients parse the
 // body as usual.
 //
 // Trade-off: once padding has started the status code is already sent, so an
-// Ollama error arrives as 200 with an {"error": ...} body. The real status is
-// sent in the X-Upstream-Status trailer and logged.
+// upstream error arrives as 200 with an {"error": ...} body. The real status
+// is sent in the X-Upstream-Status trailer and logged.
 //
 // Streaming requests, and everything else, pass through unchanged.
+//
+// Routing (vLLM, one server per model): if KEEPALIVE_ROUTES is set, e.g.
+// "qwen=http://vllm-a:8000 llama=http://vllm-b:8000", inference requests go
+// to the upstream named by their "model" field, an unknown model gets a 404,
+// and GET /v1/models merges the model lists of every upstream. Requests with
+// no model, and all other paths, go to KEEPALIVE_UPSTREAM. Without
+// KEEPALIVE_ROUTES everything goes to KEEPALIVE_UPSTREAM, as before.
 package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,13 +36,15 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	// Request bodies are buffered to read the "stream" field. Chat requests
+	// Request bodies are buffered to read the "stream" and "model" fields. Chat requests
 	// with base64 images can be several MB.
 	maxBodyBytes = 64 << 20
 
@@ -63,6 +74,10 @@ func main() {
 	if err != nil || upstream.Scheme == "" || upstream.Host == "" {
 		log.Fatalf("invalid KEEPALIVE_UPSTREAM: %v", err)
 	}
+	routes, err := parseRoutes(os.Getenv("KEEPALIVE_ROUTES"))
+	if err != nil {
+		log.Fatalf("invalid KEEPALIVE_ROUTES: %v", err)
+	}
 	interval, err := time.ParseDuration(getenv("KEEPALIVE_INTERVAL", "20s"))
 	if err != nil || interval <= 0 || interval >= 90*time.Second {
 		log.Fatalf("KEEPALIVE_INTERVAL must be a duration between 0 and 90s (Cloudflare gives up at ~100s)")
@@ -70,12 +85,15 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           newHandler(upstream, interval),
+		Handler:           newRoutingHandler(upstream, routes, interval),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: responses may legitimately take many minutes.
 	}
 	log.Printf("listening on %s, upstream %s, padding interval %s", listen, upstream, interval)
+	for _, name := range sortedNames(routes) {
+		log.Printf("route: model %q -> %s", name, routes[name])
+	}
 	log.Fatal(srv.ListenAndServe())
 }
 
@@ -103,11 +121,57 @@ func healthcheck(listen string) int {
 	return 0
 }
 
+// parseRoutes parses KEEPALIVE_ROUTES: model=url pairs separated by
+// whitespace and/or commas. An empty string means no routing.
+func parseRoutes(s string) (map[string]*url.URL, error) {
+	routes := make(map[string]*url.URL)
+	sep := func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' }
+	for _, f := range strings.FieldsFunc(s, sep) {
+		name, raw, ok := strings.Cut(f, "=")
+		if !ok || name == "" {
+			return nil, fmt.Errorf("%q: want model=url", f)
+		}
+		if _, dup := routes[name]; dup {
+			return nil, fmt.Errorf("model %q listed twice", name)
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("%q: invalid upstream URL", f)
+		}
+		routes[name] = u
+	}
+	return routes, nil
+}
+
+func sortedNames(routes map[string]*url.URL) []string {
+	names := make([]string, 0, len(routes))
+	for n := range routes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// upstreamKey holds the routed upstream (*url.URL) in a request's context.
+type upstreamKey struct{}
+
+// newHandler proxies everything to a single upstream (no routing).
 func newHandler(upstream *url.URL, interval time.Duration) http.Handler {
+	return newRoutingHandler(upstream, nil, interval)
+}
+
+// newRoutingHandler proxies to def or, for an inference request whose
+// "model" is in routes, to that model's upstream. With no routes it is a
+// plain single-upstream proxy.
+func newRoutingHandler(def *url.URL, routes map[string]*url.URL, interval time.Duration) http.Handler {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(upstream)
-			pr.Out.Host = pr.In.Host // same Host header Ollama saw from cloudflared before
+			u, ok := pr.In.Context().Value(upstreamKey{}).(*url.URL)
+			if !ok {
+				u = def
+			}
+			pr.SetURL(u)
+			pr.Out.Host = pr.In.Host // same Host header the server saw from cloudflared before
 		},
 		FlushInterval: -1, // flush every write, so streamed tokens aren't held back
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -121,7 +185,11 @@ func newHandler(upstream *url.URL, interval time.Duration) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pad, err := wantsPadding(w, r)
+		if len(routes) > 0 && r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			serveMergedModels(w, r, routes)
+			return
+		}
+		pad, model, err := inspect(w, r)
 		if err != nil {
 			status := http.StatusBadRequest
 			var mbe *http.MaxBytesError
@@ -130,6 +198,18 @@ func newHandler(upstream *url.URL, interval time.Duration) http.Handler {
 			}
 			http.Error(w, err.Error(), status)
 			return
+		}
+		if len(routes) > 0 && model != "" {
+			u, ok := routes[model]
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{
+					"message": fmt.Sprintf("model %q not found", model),
+					"type":    "NotFoundError",
+					"code":    http.StatusNotFound,
+				}})
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), upstreamKey{}, u))
 		}
 		if !pad {
 			rp.ServeHTTP(w, r)
@@ -153,34 +233,95 @@ func newHandler(upstream *url.URL, interval time.Duration) http.Handler {
 	})
 }
 
-// wantsPadding reports whether r is a non-streaming inference request. It
-// buffers the body to read the "stream" field, then restores it for the proxy.
+// wantsPadding reports whether r is a non-streaming inference request.
 func wantsPadding(w http.ResponseWriter, r *http.Request) (bool, error) {
+	pad, _, err := inspect(w, r)
+	return pad, err
+}
+
+// inspect reports whether r is a non-streaming inference request, and its
+// "model" field. It buffers the body to read them, then restores it for the
+// proxy. Other requests' bodies are not read.
+func inspect(w http.ResponseWriter, r *http.Request) (pad bool, model string, err error) {
 	if r.Method != http.MethodPost {
-		return false, nil
+		return false, "", nil
 	}
 	streamDefault, ok := paddable[r.URL.Path]
 	if !ok {
-		return false, nil
+		return false, "", nil
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 
 	var req struct {
-		Stream *bool `json:"stream"`
+		Stream *bool  `json:"stream"`
+		Model  string `json:"model"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		return false, nil // not JSON: let Ollama reject it with its usual error
+		return false, "", nil // not JSON: let the upstream reject it with its usual error
 	}
 	stream := streamDefault
 	if req.Stream != nil {
 		stream = *req.Stream
 	}
-	return !stream, nil
+	return !stream, req.Model, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+var modelsClient = &http.Client{Timeout: 30 * time.Second}
+
+// serveMergedModels answers GET /v1/models with the models of every routed
+// upstream, in route-name order. If any upstream fails it returns 502, so a
+// partial list is never mistaken for the full one.
+func serveMergedModels(w http.ResponseWriter, r *http.Request, routes map[string]*url.URL) {
+	seen := make(map[string]bool)
+	data := []json.RawMessage{}
+	for _, name := range sortedNames(routes) {
+		u := routes[name].JoinPath("/v1/models").String()
+		if seen[u] {
+			continue
+		}
+		seen[u] = true
+		models, err := fetchModels(r.Context(), u)
+		if err != nil {
+			log.Printf("upstream error: GET %s: %v", u, err)
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream unavailable"})
+			return
+		}
+		data = append(data, models...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+func fetchModels(ctx context.Context, u string) ([]json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := modelsClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	var list struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&list); err != nil {
+		return nil, err
+	}
+	return list.Data, nil
 }
 
 // padWriter wraps the client's ResponseWriter. Until the proxy writes the

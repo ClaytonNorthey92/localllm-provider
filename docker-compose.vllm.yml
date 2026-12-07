@@ -1,0 +1,256 @@
+# vLLM variant of docker-compose.yml: same keepalive proxy, cloudflared,
+# networks and hardening, with one vLLM container per model instead of Ollama.
+#
+#   docker compose -f docker-compose.vllm.yml build
+#   docker compose -f docker-compose.vllm.yml up -d
+#
+# It uses the same bridge names and subnet as docker-compose.yml, so the
+# egress firewall applies unchanged, and the two stacks cannot run at the same
+# time: `docker compose down` the Ollama one first.
+#
+# By default it serves two models on one GPU: vllm-a (Qwen3.8 27B) and
+# vllm-b (Qwen3 1.7B), named like their Ollama tags (qwen3.8:27b, qwen3:1.7b).
+# To serve another model, copy the vllm-b service, set its variables in .env
+# and add it to KEEPALIVE_ROUTES. To serve just one, delete vllm-b and its
+# keepalive entries. ci/vllm-config-check.sh fails if a vllm-* service is
+# missing from KEEPALIVE_ROUTES.
+name: localllm-vllm
+
+# Settings shared by every vLLM service.
+x-vllm: &vllm
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  environment:
+    # Also set in vllm/Dockerfile; repeated here so the config check sees them.
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    HF_HUB_DISABLE_TELEMETRY: "1"
+    VLLM_NO_USAGE_STATS: "1"
+    DO_NOT_TRACK: "1"
+  tmpfs:
+    - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    # vLLM/Triton/torch compile kernels at startup and load them from here, so
+    # unlike /tmp this one allows exec (still nosuid, nodev). It counts
+    # against mem_limit.
+    - /cache:size=${VLLM_CACHE_SIZE:-4g},uid=65532,gid=65532,mode=0700,exec,nosuid,nodev
+  ipc: private
+  # vLLM's worker processes share tensors through /dev/shm.
+  shm_size: ${VLLM_SHM_SIZE:-2g}
+  # pids include threads; torch starts many.
+  pids_limit: 2048
+  # At most 1 MB of logs (one file, no rotated copies).
+  logging:
+    driver: json-file
+    options:
+      max-size: "1m"
+      max-file: "1"
+  ulimits:
+    nofile: { soft: 65536, hard: 65536 }
+  # No ports, no volumes, no docker socket. Only reachable on llm_internal.
+  networks:
+    - llm_internal
+  restart: unless-stopped
+
+services:
+  vllm-a:
+    <<: *vllm
+    build:
+      context: ./vllm
+      args:
+        VLLM_VERSION: ${VLLM_VERSION:?set VLLM_VERSION in .env}
+        VLLM_DIGEST: ${VLLM_DIGEST:?set VLLM_DIGEST in .env}
+        MODEL: ${VLLM_A_MODEL:?set VLLM_A_MODEL in .env}
+        MODEL_REVISION: ${VLLM_A_REVISION:?set VLLM_A_REVISION in .env}
+      secrets:
+        - hf_token
+    image: localllm/vllm:${VLLM_VERSION}-a
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      # The name clients put in "model"; keepalive routes on it.
+      - --served-model-name
+      - ${VLLM_A_NAME:?set VLLM_A_NAME in .env}
+      - --gpu-memory-utilization
+      - ${VLLM_A_GPU_UTIL:-0.80}
+      - --max-model-len
+      - ${VLLM_A_MAX_LEN:-16384}
+    mem_limit: ${VLLM_A_MEM_LIMIT:-40g}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${VLLM_A_GPU:-0}"]
+              capabilities: [gpu]
+
+  # Second model. Copy this block for more (vllm-c, ...), and add each one to
+  # keepalive's KEEPALIVE_ROUTES and depends_on.
+  # Sharing a GPU with vllm-a (the default): the GPU_UTIL values must add up
+  # to less than 1, and depends_on starts it only after vllm-a is up, so the
+  # two don't measure free GPU memory at the same time. On its own GPU, set
+  # VLLM_B_GPU.
+  vllm-b:
+    <<: *vllm
+    build:
+      context: ./vllm
+      args:
+        VLLM_VERSION: ${VLLM_VERSION:?set VLLM_VERSION in .env}
+        VLLM_DIGEST: ${VLLM_DIGEST:?set VLLM_DIGEST in .env}
+        MODEL: ${VLLM_B_MODEL:?set VLLM_B_MODEL in .env}
+        MODEL_REVISION: ${VLLM_B_REVISION:?set VLLM_B_REVISION in .env}
+      secrets:
+        - hf_token
+    image: localllm/vllm:${VLLM_VERSION}-b
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --served-model-name
+      - ${VLLM_B_NAME:?set VLLM_B_NAME in .env}
+      - --gpu-memory-utilization
+      - ${VLLM_B_GPU_UTIL:-0.12}
+      - --max-model-len
+      - ${VLLM_B_MAX_LEN:-8192}
+    mem_limit: ${VLLM_B_MEM_LIMIT:-16g}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${VLLM_B_GPU:-0}"]
+              capabilities: [gpu]
+    depends_on:
+      vllm-a:
+        condition: service_healthy
+
+  # Reverse proxy in front of the vLLM servers: the tunnel hostname points here
+  # (http://keepalive:8080), as with Ollama. It routes each request to the
+  # server named by its "model" field (KEEPALIVE_ROUTES), merges GET /v1/models
+  # across servers, and pads slow non-streaming responses so Cloudflare's ~100s
+  # origin timeout (524) never fires. See keepalive/main.go.
+  keepalive:
+    build:
+      context: ./keepalive
+      args:
+        GO_IMAGE: ${GO_IMAGE:?set GO_IMAGE in .env}
+        DISTROLESS_STATIC_IMAGE: ${DISTROLESS_STATIC_IMAGE:?set DISTROLESS_STATIC_IMAGE in .env}
+    image: localllm/keepalive:local
+    environment:
+      # Requests with no "model" field, and non-inference paths, go here.
+      KEEPALIVE_UPSTREAM: http://vllm-a:8000
+      # model=url pairs, space-separated. Add one per vllm-* service.
+      KEEPALIVE_ROUTES: >-
+        ${VLLM_A_NAME}=http://vllm-a:8000
+        ${VLLM_B_NAME}=http://vllm-b:8000
+      KEEPALIVE_INTERVAL: ${KEEPALIVE_INTERVAL:-20s}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ipc: private
+    pids_limit: 64
+    # Request bodies (up to 64 MB each, e.g. base64 images) are buffered.
+    mem_limit: 512m
+    # At most 1 MB of logs (one file, no rotated copies).
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
+    # No ports, no volumes. Same internal-only network as the vLLM servers.
+    networks:
+      - llm_internal
+    depends_on:
+      vllm-a:
+        condition: service_healthy
+      vllm-b:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Identical to docker-compose.yml (ci/vllm-config-check.sh enforces this).
+  cloudflared:
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:?set CLOUDFLARED_VERSION in .env}@${CLOUDFLARED_DIGEST:?set CLOUDFLARED_DIGEST in .env}
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --protocol
+      - quic
+      - --edge-ip-version
+      - "4"
+      - --metrics
+      - 127.0.0.1:2000
+      - run
+      - --token-file
+      - /run/secrets/tunnel_token
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ipc: private
+    pids_limit: 128
+    mem_limit: 256m
+    # At most 1 MB of logs (one file, no rotated copies).
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
+    # File-based secrets are bind-mounted as-is: on the host the file must be
+    # owned by 65532 with mode 0400 (see README).
+    secrets:
+      - tunnel_token
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1
+    networks:
+      - llm_internal
+      - tunnel_egress
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:2000", "ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      keepalive:
+        condition: service_healthy
+    restart: unless-stopped
+
+# Identical to docker-compose.yml (ci/vllm-config-check.sh enforces this).
+networks:
+  # No route to the outside world at all.
+  llm_internal:
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-llm-int
+      # No host address on the bridge (Docker Engine >= 28): the host cannot
+      # reach the model servers, and they cannot reach services on the host.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+  # cloudflared's only path out. Locked to Cloudflare by firewall/tunnel-egress.sh.
+  tunnel_egress:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-tunnel
+      com.docker.network.bridge.enable_icc: "false"
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+
+secrets:
+  tunnel_token:
+    file: ./secrets/tunnel_token
+  # Build-time only, for gated models. Leave HF_TOKEN_FILE unset for public
+  # models (an empty token).
+  hf_token:
+    file: ${HF_TOKEN_FILE:-/dev/null}

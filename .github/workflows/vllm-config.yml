@@ -1,0 +1,32 @@
+name: vllm-config
+
+# Static checks for the vLLM stack: renders docker-compose.vllm.yml with the
+# pinned values from .env.example and checks its hardening, keepalive routes
+# and parity with docker-compose.yml, and lints vllm/Dockerfile. Nothing is
+# built or started: the vLLM image needs a GPU and is too large for hosted runners.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Compose + Dockerfile checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Static checks
+        run: bash ci/vllm-config-check.sh
