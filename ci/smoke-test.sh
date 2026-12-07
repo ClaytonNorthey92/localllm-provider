@@ -4,8 +4,7 @@
 # Builds the image with small models baked in (MODELS, space- or
 # comma-separated), starts it with the hardened compose config (minus the GPU
 # reservation), checks the hardening and network isolation, checks every model
-# is listed by /api/tags, sends "hello" to each model through the keepalive
-# proxy and fails unless each
+# is listed by /api/tags, sends "hello" to each model and fails unless each
 # one replies.
 # cloudflared is started with a fake token, off the egress network, only to
 # check that it exposes no listeners to ollama.
@@ -16,7 +15,7 @@
 # them); any of them already set in the environment wins.
 set -euo pipefail
 
-for key in OLLAMA_VERSION OLLAMA_DIGEST CLOUDFLARED_VERSION CLOUDFLARED_DIGEST GO_IMAGE DISTROLESS_STATIC_IMAGE; do
+for key in OLLAMA_VERSION OLLAMA_DIGEST CLOUDFLARED_VERSION CLOUDFLARED_DIGEST; do
   if [[ -z "${!key:-}" ]]; then
     val="$(sed -n "s/^${key}=//p" .env.example | tail -n1 | tr -d '\r')"
     [[ -n "$val" ]] || { echo "::error::${key} not set and not found in .env.example"; exit 1; }
@@ -30,8 +29,6 @@ export MODELS="${MODELS:-${MODEL:-smollm2:135m smollm2:360m}}"
 read -r -a models <<<"${MODELS//,/ }"
 (( ${#models[@]} > 0 )) || { echo "::error::MODELS is empty"; exit 1; }
 export OLLAMA_MEM_LIMIT="${OLLAMA_MEM_LIMIT:-4g}"
-# Pad almost immediately in CI so the inference requests exercise padding.
-export KEEPALIVE_INTERVAL="${KEEPALIVE_INTERVAL:-100ms}"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.23.0}"
 BUSYBOX_IMAGE="${BUSYBOX_IMAGE:-busybox:1.37.0}"
 NETWORK="localllm_llm_internal"
@@ -89,12 +86,12 @@ if (( server_major < 28 )); then
 fi
 
 echo "::group::Build image (OLLAMA_VERSION=${OLLAMA_VERSION}, MODELS=${models[*]})"
-compose build --pull ollama keepalive
+compose build --pull ollama
 echo "::endgroup::"
 
 echo "::group::Start ollama"
-compose up -d --wait --wait-timeout 300 ollama keepalive
-compose ps ollama keepalive
+compose up -d --wait --wait-timeout 300 ollama
+compose ps ollama
 echo "::endgroup::"
 
 echo "::group::Check hardening"
@@ -117,25 +114,6 @@ if ! docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep
 fi
 echo "ok: OLLAMA_NO_CLOUD=1"
 expect_log_cap "$cid" ollama
-echo "::endgroup::"
-
-echo "::group::Check keepalive proxy hardening"
-ka_cid="$(compose ps -q keepalive)"
-ka_user="$(docker inspect -f '{{.Config.User}}' "$ka_cid")"
-ka_ro="$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$ka_cid")"
-ka_caps="$(docker inspect -f '{{.HostConfig.CapDrop}}' "$ka_cid")"
-ka_secopt="$(docker inspect -f '{{.HostConfig.SecurityOpt}}' "$ka_cid")"
-ka_nets="$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}' "$ka_cid")"
-echo "user=${ka_user} read_only=${ka_ro} cap_drop=${ka_caps} security_opt=${ka_secopt} networks=${ka_nets}"
-[[ "$ka_user" == "65532:65532" ]] || { echo "::error::keepalive not running as 65532:65532"; exit 1; }
-[[ "$ka_ro" == "true" ]]          || { echo "::error::keepalive root filesystem is not read-only"; exit 1; }
-[[ "$ka_caps" == *ALL* ]]         || { echo "::error::keepalive capabilities not dropped"; exit 1; }
-[[ "$ka_secopt" == *no-new-privileges* ]] || { echo "::error::keepalive no-new-privileges not set"; exit 1; }
-[[ "$ka_nets" == "${NETWORK} " ]] || { echo "::error::keepalive must be on ${NETWORK} only (got: ${ka_nets})"; exit 1; }
-if docker inspect -f '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}' "$ka_cid" | grep -q .; then
-  echo "::error::keepalive publishes ports on the host"; exit 1
-fi
-expect_log_cap "$ka_cid" keepalive
 echo "::endgroup::"
 
 echo "::group::Check network isolation"
@@ -269,26 +247,13 @@ for m in "${models[@]}"; do
 done
 echo "::endgroup::"
 
-echo "::group::Check keepalive proxy passes requests through"
-ka_tags="$(ollama_api --max-time 30 http://keepalive:8080/api/tags)"
-if [[ "$(echo "$ka_tags" | jq -S .)" != "$(echo "$tags" | jq -S .)" ]]; then
-  echo "::error::/api/tags through keepalive differs from ollama's"; exit 1
-fi
-echo "ok: /api/tags through keepalive matches ollama"
-echo "::endgroup::"
-
-# Inference goes through keepalive, the way production traffic does. CI sets
-# KEEPALIVE_INTERVAL very short, so slow CPU replies are usually padded; the
-# padding logic itself is covered by the Go unit tests run in its image build.
 for m in "${models[@]}"; do
-  echo "::group::Inference: \"hello\" to ${m} (via keepalive)"
+  echo "::group::Inference: \"hello\" to ${m}"
   payload="$(jq -nc --arg m "$m" \
     '{model: $m, prompt: "hello", stream: false, options: {num_predict: 32}}')"
   resp="$(ollama_api --max-time 300 \
     -H 'Content-Type: application/json' \
-    -d "$payload" http://keepalive:8080/api/generate)"
-  pad="${resp%%[! ]*}"
-  echo "leading keep-alive spaces: ${#pad}"
+    -d "$payload" http://ollama:11434/api/generate)"
   echo "$resp" | jq .
   echo "::endgroup::"
 
