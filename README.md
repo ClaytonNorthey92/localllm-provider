@@ -1,6 +1,6 @@
 # localllm-provider
 
-Hardened home server serving `qwen3.8:27b` (or any set of models you choose) through [Ollama](https://ollama.com) on an NVIDIA GPU. It is reachable **only** through a Cloudflare Tunnel.
+Hardened home server serving `qwen3.8:27b` (or any set of models you choose) through [Ollama](https://ollama.com), or optionally [vLLM](#using-vllm-instead-of-ollama), on an NVIDIA GPU. It is reachable **only** through a Cloudflare Tunnel.
 
 ```
 Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ── cloudflared ──► keepalive:8080 ──► ollama:11434
@@ -115,6 +115,130 @@ Ollama's OpenAI-compatible API is at `https://llm.example.com/v1/`.
 
 The `model` field picks any model baked into the image; `GET /api/tags` lists them. Models load into memory on first use. Loaded models stay resident (`OLLAMA_KEEP_ALIVE=-1`) until Ollama needs the memory for another one, so set `OLLAMA_MEM_LIMIT` (and GPU memory expectations) for the models you plan to use at the same time. To cap how many are loaded at once, set `OLLAMA_MAX_LOADED_MODELS` in the `ollama` service's `environment:`.
 
+## Using vLLM instead of Ollama
+
+`docker-compose.vllm.yml` runs the same stack with [vLLM](https://docs.vllm.ai) instead of Ollama. The keepalive proxy, cloudflared, networks, firewall and tunnel hostname (`http://keepalive:8080`) are all the same. vLLM serves one model per server process, so each model gets its own container and image, and keepalive routes each request by its `model` field:
+
+```
+cloudflared ──► keepalive:8080 ──(route by "model")──► vllm-a:8000   qwen3.8:27b  (Qwen/Qwen3.8-27B-FP8)
+                                                  └──► vllm-b:8000   qwen3:1.7b   (Qwen/Qwen3-1.7B)
+```
+
+By default it serves these two models, under the same names as their Ollama tags, so clients work unchanged against either stack.
+
+The two stacks use the same bridge names and subnet, so only one can run at a time: `docker compose down` one before you start the other.
+
+### What's different from the Ollama image
+
+| | Ollama (`Dockerfile`) | vLLM (`vllm/Dockerfile`) |
+|---|---|---|
+| Base | distroless | official `vllm/vllm-openai`, pinned by digest, then stripped: no `sh`/`bash`/`dash`, no `apt`/`dpkg`/`pip`/`uv`, no setuid/setgid bits |
+| User, rootfs, caps, network, ports, logs | uid 65532, read-only, all dropped, internal only, none, 1 MB | same |
+| Models | several per image | one per image, pinned to a Hugging Face commit (`VLLM_*_REVISION`) |
+| Writable, executable storage | none (`/tmp` is `noexec`) | a `/cache` tmpfs that allows exec (still `nosuid`, `nodev`). vLLM, Triton and torch compile GPU kernels at startup and load them from here. `/tmp` is still `noexec`. |
+| Runtime network use | none | none: `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `VLLM_NO_USAGE_STATS=1`, `DO_NOT_TRACK=1` |
+
+vLLM can't be distroless the way Ollama is: it's a large Python/CUDA application, and Triton runs the system C compiler at runtime. `--trust-remote-code` is never enabled, so a model repo can't run its own Python code.
+
+### Setup
+
+Follow [Setup](#setup) above, with these changes:
+
+1. **Configure.** In `.env` (copied from `.env.example`), set the `VLLM_*` values. Each model is a block of `VLLM_<X>_*` variables:
+   - `VLLM_A_MODEL`: Hugging Face repo id.
+   - `VLLM_A_REVISION`: commit sha. Get it with `curl -s https://huggingface.co/api/models/<repo> | jq -r .sha`.
+   - `VLLM_A_NAME`: what clients send as `"model"`.
+   - `VLLM_A_GPU`, `VLLM_A_GPU_UTIL`, `VLLM_A_MAX_LEN` and `VLLM_A_MEM_LIMIT`: GPU and memory settings.
+
+   The defaults are `vllm-a` = `Qwen/Qwen3.8-27B-FP8` (`qwen3.8:27b`, about 31 GB of weights) and `vllm-b` = `Qwen/Qwen3-1.7B` (`qwen3:1.7b`, about 4 GB). Both share GPU 0, with `VLLM_A_GPU_UTIL=0.80` and `VLLM_B_GPU_UTIL=0.12`, so the default needs a GPU with 48 GB or more. On a smaller GPU, either put `vllm-b` on a second GPU (`VLLM_B_GPU=1`), or choose smaller models. The pinned vLLM image needs an NVIDIA driver with CUDA 13 support (580 or newer).
+
+   For a **gated model**, store your Hugging Face token and point `HF_TOKEN_FILE` at it. It's passed to the build as a BuildKit secret and is never stored in the image:
+   ```sh
+   printf '%s' '<HF_TOKEN>' > secrets/hf_token
+   chmod 0400 secrets/hf_token
+   # .env: HF_TOKEN_FILE=./secrets/hf_token
+   ```
+
+2. **Tunnel and Access.** Same as for Ollama. The hostname's service is still `http://keepalive:8080`. vLLM has a different API, so use this WAF rule instead, which allows only the OpenAI-compatible inference endpoints. It blocks `/metrics`, `/tokenize`, `/health` and anything else vLLM exposes:
+   ```
+   (http.host eq "llm.example.com" and not (
+     http.request.uri.path in {"/v1/chat/completions" "/v1/completions" "/v1/embeddings" "/v1/models"}
+   ))
+   ```
+
+3. **Build.** The vLLM base image is about 20 GB, plus the model weights. Downloading the weights needs network access at build time.
+   ```sh
+   docker compose -f docker-compose.vllm.yml build
+   ```
+
+4. **Firewall.** `firewall/tunnel-egress.sh` works unchanged.
+
+5. **Start.** Loading the model and compiling kernels can take several minutes. keepalive and cloudflared wait for the vLLM healthcheck.
+   ```sh
+   docker compose down                       # stop the Ollama stack if it's running
+   docker compose -f docker-compose.vllm.yml up -d
+   ```
+
+### Using it
+
+```sh
+curl https://llm.example.com/v1/chat/completions \
+  -H "CF-Access-Client-Id: <id>" \
+  -H "CF-Access-Client-Secret: <secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.8:27b","messages":[{"role":"user","content":"hello"}]}'
+```
+
+Use `"model":"qwen3:1.7b"` for the small model. `GET /v1/models` lists the models from every vLLM server. A request for a model that isn't configured gets a 404 from keepalive. Non-streaming requests are padded exactly as with Ollama.
+
+### Changing the models
+
+- **Swap a model:** change its `VLLM_<X>_MODEL`, `_REVISION` and `_NAME` in `.env`, then rebuild.
+- **Add a model:**
+  1. Copy the `vllm-b` service in `docker-compose.vllm.yml` as `vllm-c`, changing `VLLM_B_` to `VLLM_C_` and the image suffix `-b` to `-c`.
+  2. Add `vllm-c` to keepalive's `depends_on`.
+  3. Add `${VLLM_C_NAME}=http://vllm-c:8000` to `KEEPALIVE_ROUTES`.
+  4. Set the `VLLM_C_*` values in `.env`.
+- **Serve one model:** delete the `vllm-b` service, its `KEEPALIVE_ROUTES` line and its keepalive `depends_on` entry.
+- **GPU sharing:**
+  - Models on one GPU need `*_GPU_UTIL` values that add up to less than 1. vLLM reserves that fraction up front for weights plus KV cache.
+  - `vllm-b` starts after `vllm-a` is healthy, so the two don't measure free memory at the same time.
+  - To put a model on its own GPU, set its `VLLM_<X>_GPU`, for example `VLLM_B_GPU=1`.
+
+`ci/vllm-config-check.sh` fails if a `vllm-*` service has no matching route.
+
+### Checking the vLLM stack on the GPU host
+
+CI only checks the configuration (see [CI](#ci)), so run these on the host:
+
+```sh
+C=localllm-vllm-vllm-a-1
+NET=localllm-vllm_llm_internal
+
+# Non-root, read-only, no caps
+docker inspect $C --format '{{.Config.User}} ro={{.HostConfig.ReadonlyRootfs}} caps={{.HostConfig.CapDrop}} sec={{.HostConfig.SecurityOpt}}'
+
+# No shell in the image (should fail)
+docker compose -f docker-compose.vllm.yml exec vllm-a sh
+
+# GPU in use
+docker compose -f docker-compose.vllm.yml logs vllm-a | grep -iE 'cuda|gpu|kv cache'
+nvidia-smi
+
+# Models and a reply, through keepalive (the way cloudflared reaches it)
+docker run --rm --network $NET curlimages/curl -s http://keepalive:8080/v1/models
+docker run --rm --network $NET curlimages/curl -s http://keepalive:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8:27b","messages":[{"role":"user","content":"hello"}],"max_tokens":32}'
+
+# No egress, no DNS, no host (all should fail)
+docker run --rm --network container:$C curlimages/curl -m5 https://example.com
+docker run --rm --network container:$C curlimages/curl -m5 https://1.1.1.1
+docker run --rm --network container:$C curlimages/curl -m5 http://<host-lan-ip>
+```
+
+If startup fails with a permission or `exec` error under `/cache`, or a missing-binary error, the stripped image or the tmpfs settings may need adjusting for your vLLM version. `docker compose -f docker-compose.vllm.yml logs vllm-a` shows which file or binary is involved.
+
 ## Running on a Windows home computer
 
 The same stack runs on Windows 10/11 with Docker Desktop, using Linux containers on the WSL2 backend. An NVIDIA GPU is passed through to the container by WSL2; no NVIDIA Container Toolkit is installed on Windows.
@@ -224,6 +348,7 @@ Two GitHub Actions workflows build the hardened image with two small models (`sm
 | `.github/workflows/smoke-linux.yml` | `ubuntu-24.04` | Docker Engine |
 | `.github/workflows/smoke-windows-wsl2.yml` | `windows-2022` (non-blocking) | Docker Engine inside a WSL2 Ubuntu distro (Linux containers on the WSL2 backend) |
 | `.github/workflows/keepalive-test.yml` | `ubuntu-24.04` | Go unit tests for the keepalive proxy, in the pinned `GO_IMAGE` (no network) |
+| `.github/workflows/vllm-config.yml` | `ubuntu-24.04` | Static checks for the vLLM stack (`ci/vllm-config-check.sh`): renders `docker-compose.vllm.yml` with `.env.example` and checks every service is non-root, read-only, capability-free, `no-new-privileges`, port- and volume-free with capped logs; vLLM services are internal-only, offline, `noexec` on `/tmp`, without `--trust-remote-code`, and each has a keepalive route; cloudflared and the networks match `docker-compose.yml`; `vllm/Dockerfile` passes `docker build --check`. Nothing is built: the vLLM image needs a GPU and is too large for hosted runners |
 
 Both smoke tests run on the CPU. `ci/compose.ci.yml` removes the GPU reservation and starts cloudflared only for the listener test, with a randomly generated fake token and no egress network; all other hardening is unchanged. The Windows job relies on nested virtualization, which GitHub doesn't officially support on hosted runners.
 
@@ -231,7 +356,8 @@ Run the same test locally with Docker Engine:
 
 ```sh
 bash ci/smoke-test.sh      # versions and digests come from .env.example
-bash ci/keepalive-test.sh  # keepalive proxy unit tests
+bash ci/keepalive-test.sh  # keepalive proxy unit tests (including model routing)
+bash ci/vllm-config-check.sh  # vLLM compose/Dockerfile static checks
 ```
 
 ## Troubleshooting
