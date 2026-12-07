@@ -2,7 +2,7 @@
 #
 # Keep-alive proxy between cloudflared and Ollama (see main.go).
 #   - Static Go binary, standard library only (no third-party modules).
-#   - Unit tests run during the build; a failing test fails the image build.
+#   - Unit tests are not run here; CI runs them (ci/keepalive-test.sh).
 #   - Final image is distroless static: no shell, no libc, runs as 65532.
 
 # Pinned by tag + digest in .env (GO_IMAGE, DISTROLESS_STATIC_IMAGE).
@@ -12,11 +12,8 @@ ARG DISTROLESS_STATIC_IMAGE
 FROM ${GO_IMAGE} AS build
 WORKDIR /src
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath GOTOOLCHAIN=local
-COPY go.mod ./
-COPY *.go ./
-RUN go vet ./... \
- && go test -count=1 ./... \
- && go build -ldflags='-s -w' -o /out/keepalive .
+COPY go.mod main.go ./
+RUN go build -ldflags='-s -w' -o /out/keepalive .
 
 FROM ${DISTROLESS_STATIC_IMAGE} AS final
 LABEL org.opencontainers.image.title="localllm-keepalive" \

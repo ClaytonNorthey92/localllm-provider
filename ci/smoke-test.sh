@@ -279,7 +279,7 @@ echo "::endgroup::"
 
 # Inference goes through keepalive, the way production traffic does. CI sets
 # KEEPALIVE_INTERVAL very short, so slow CPU replies are usually padded; the
-# padding logic itself is covered by the Go unit tests run in its image build.
+# padding logic itself is covered by the Go unit tests (ci/keepalive-test.sh).
 for m in "${models[@]}"; do
   echo "::group::Inference: \"hello\" to ${m} (via keepalive)"
   payload="$(jq -nc --arg m "$m" \
