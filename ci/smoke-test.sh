@@ -8,14 +8,23 @@
 # check that it exposes no listeners to ollama.
 #
 # Run from the repo root. Requires docker + compose plugin, jq and python3.
-#   OLLAMA_VERSION=0.40.17 bash ci/smoke-test.sh
+#   bash ci/smoke-test.sh
+# Image versions and digests come from .env.example (the single place to bump
+# them); any of them already set in the environment wins.
 set -euo pipefail
 
-: "${OLLAMA_VERSION:?set OLLAMA_VERSION (ollama/ollama image tag, e.g. 0.40.17)}"
-export OLLAMA_VERSION
+for key in OLLAMA_VERSION OLLAMA_DIGEST CLOUDFLARED_VERSION CLOUDFLARED_DIGEST; do
+  if [[ -z "${!key:-}" ]]; then
+    val="$(sed -n "s/^${key}=//p" .env.example | tail -n1 | tr -d '\r')"
+    [[ -n "$val" ]] || { echo "::error::${key} not set and not found in .env.example"; exit 1; }
+    printf -v "$key" '%s' "$val"
+  fi
+  export "${key?}"
+done
+echo "ollama/ollama:${OLLAMA_VERSION}@${OLLAMA_DIGEST}"
+echo "cloudflare/cloudflared:${CLOUDFLARED_VERSION}@${CLOUDFLARED_DIGEST}"
 export MODEL="${MODEL:-smollm2:135m}"
 export OLLAMA_MEM_LIMIT="${OLLAMA_MEM_LIMIT:-4g}"
-export CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.11.1}"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.23.0}"
 BUSYBOX_IMAGE="${BUSYBOX_IMAGE:-busybox:1.37.0}"
 NETWORK="localllm_llm_internal"

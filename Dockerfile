@@ -10,12 +10,14 @@
 # is enforced by docker-compose.yml + firewall/tunnel-egress.sh, not here.
 
 ARG OLLAMA_VERSION
+# sha256:... of the ollama/ollama:${OLLAMA_VERSION} multi-arch index.
+ARG OLLAMA_DIGEST
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian12:nonroot
 
 ############################
 # Stage 1: fetch the model #
 ############################
-FROM ollama/ollama:${OLLAMA_VERSION} AS fetch
+FROM ollama/ollama:${OLLAMA_VERSION}@${OLLAMA_DIGEST} AS fetch
 
 ARG MODEL=qwen3.8:27b
 ENV OLLAMA_MODELS=/models \

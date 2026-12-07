@@ -6,6 +6,7 @@ services:
       context: .
       args:
         OLLAMA_VERSION: ${OLLAMA_VERSION:?set OLLAMA_VERSION in .env}
+        OLLAMA_DIGEST: ${OLLAMA_DIGEST:?set OLLAMA_DIGEST in .env}
         DISTROLESS_IMAGE: ${DISTROLESS_IMAGE:-gcr.io/distroless/cc-debian12:nonroot}
         MODEL: ${MODEL:-qwen3.8:27b}
     image: localllm/ollama:${OLLAMA_VERSION}
@@ -34,7 +35,7 @@ services:
     restart: unless-stopped
 
   cloudflared:
-    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:?set CLOUDFLARED_VERSION in .env}
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:?set CLOUDFLARED_VERSION in .env}@${CLOUDFLARED_DIGEST:?set CLOUDFLARED_DIGEST in .env}
     command:
       - tunnel
       - --no-autoupdate
