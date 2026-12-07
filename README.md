@@ -17,8 +17,10 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
 | Read-only root filesystem, only a small `noexec` tmpfs at `/tmp` | `docker-compose.yml` |
 | All capabilities dropped, `no-new-privileges`, default seccomp, pid/memory limits | `docker-compose.yml` |
 | No published ports, no volumes, no Docker socket | `docker-compose.yml` |
+| Container logs capped at 1 MB each (`json-file`, `max-size: 1m`, `max-file: 1`) | `docker-compose.yml` |
 | Ollama only on an `internal` network with `gateway_mode_ipv4: isolated`: no route out and no host address on the bridge, so it can reach neither the internet nor the host, and the host can't reach it; only cloudflared can | `docker-compose.yml` |
 | cloudflared egress limited to Cloudflare tunnel IPs (7844) + DNS; host and LAN unreachable | `firewall/tunnel-egress.sh` |
+| All models are loaded into VRAM at startup by a one-shot `preload` container (internal network only, same hardening, no model weights), and cloudflared starts only after it succeeds | `Dockerfile`, `docker-compose.yml` |
 | Authentication in front of the API | **Cloudflare Access (you must configure this)** |
 | Only inference endpoints exposed; model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`) blocked | **Cloudflare WAF rule (you must configure this)** |
 | Optional client IP allowlist | **Cloudflare Access policy or WAF rule (optional, see Setup step 3)** |
@@ -209,6 +211,7 @@ Two GitHub Actions workflows build the hardened image with two small models (`sm
 - Ollama can't reach a listener on any of the host's addresses (a control first proves the listener is reachable from an ordinary container);
 - Ollama can't reach the internet, and external DNS names don't resolve from inside it (no DNS leak);
 - `OLLAMA_NO_CLOUD=1` is set;
+- both containers' logs are capped at 1 MB;
 - cloudflared, started with the production command line but a fake token and no egress network, listens only on its own loopback, and none of its ports are reachable from Ollama. A control first confirms its metrics server is up.
 
 | Workflow | Runner | Docker |
@@ -228,6 +231,8 @@ bash ci/smoke-test.sh   # versions and digests come from .env.example
 
 - **GPU not detected in the distroless image:** the NVIDIA toolkit injects `libcuda` from the host, and some setups don't find it in distroless. Fallback: change the final stage to `FROM ollama/ollama:${OLLAMA_VERSION}`. Then remove `apt`/`dpkg`/`sh`/`bash`, strip setuid bits (`find / -xdev -perm /6000 -exec chmod a-s {} +`) and create a `nologin` user.
 - **Tunnel won't connect:** check `dmesg | grep tunnel-egress-drop` for blocked destinations. Cloudflare occasionally documents new edge ranges.
+- **First request is slow, or cloudflared logs `timeout: no recent network activity`:** the model was probably not in memory, so the request waited on a tensor load. Check `docker compose logs preload` and `docker exec localllm-ollama-1 /usr/bin/ollama ps` (every model should show `UNTIL Forever`). If there are more models than `OLLAMA_MAX_LOADED_MODELS`, raise it. If the ollama container restarted on its own, reload the models with `docker compose up preload`.
+- **Requests die after about 100 s (524):** Cloudflare gives the origin about 100 s to send its first byte, and you can't raise that on non-Enterprise plans. Long non-streaming answers can hit it even with the model loaded. Use streaming (`"stream": true` on `/v1/chat/completions`; `/api/chat` and `/api/generate` stream by default).
 - **Updating the models or Ollama:** bump `.env`, then `docker compose build --pull && docker compose up -d`.
 
 ## Optional further hardening

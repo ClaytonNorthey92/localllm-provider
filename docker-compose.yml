@@ -12,6 +12,10 @@ services:
         # old single-model name and is still honoured if MODELS is unset.
         MODELS: ${MODELS:-${MODEL:-qwen3.8:27b}}
     image: localllm/ollama:${OLLAMA_VERSION}
+    environment:
+      # Ollama evicts models beyond this count. Must be >= the number of MODELS
+      # for preload to keep them all resident.
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-3}
     user: "65532:65532"
     read_only: true
     cap_drop: [ALL]
@@ -22,6 +26,12 @@ services:
     ipc: private
     pids_limit: 256
     mem_limit: ${OLLAMA_MEM_LIMIT:-32g}
+    # At most 1 MB of logs (one file, no rotated copies).
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
     ulimits:
       nofile: { soft: 4096, hard: 4096 }
     # No ports, no volumes, no docker socket. Only reachable from cloudflared.
@@ -35,6 +45,41 @@ services:
               count: 1
               capabilities: [gpu]
     restart: unless-stopped
+
+  # One-shot: loads every model in MODELS into ollama's VRAM, then exits 0.
+  # cloudflared waits for it, so the hostname only goes live once no request
+  # has to wait on a tensor load. Re-run with `docker compose up preload`.
+  preload:
+    build:
+      context: .
+      target: preload
+      args:
+        OLLAMA_VERSION: ${OLLAMA_VERSION:?set OLLAMA_VERSION in .env}
+        OLLAMA_DIGEST: ${OLLAMA_DIGEST:?set OLLAMA_DIGEST in .env}
+        MODELS: ${MODELS:-${MODEL:-qwen3.8:27b}}
+    image: localllm/ollama-preload:${OLLAMA_VERSION}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    ipc: private
+    pids_limit: 64
+    mem_limit: 256m
+    # At most 1 MB of logs (one file, no rotated copies).
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
+    networks:
+      - llm_internal
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
 
   cloudflared:
     image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:?set CLOUDFLARED_VERSION in .env}@${CLOUDFLARED_DIGEST:?set CLOUDFLARED_DIGEST in .env}
@@ -58,6 +103,12 @@ services:
     ipc: private
     pids_limit: 128
     mem_limit: 256m
+    # At most 1 MB of logs (one file, no rotated copies).
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
     # File-based secrets are bind-mounted as-is: on the host the file must be
     # owned by 65532 with mode 0400 (see README).
     secrets:
@@ -77,6 +128,8 @@ services:
     depends_on:
       ollama:
         condition: service_healthy
+      preload:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 networks:
