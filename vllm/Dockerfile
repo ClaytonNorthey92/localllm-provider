@@ -65,8 +65,12 @@ COPY --from=fetch --chown=0:0 /models /models
 #  - no package managers or pip: nothing to install software with at runtime.
 #  - no setuid/setgid binaries.
 #  - gcc and ldconfig stay: Triton runs them (without a shell) to build and
-#    load its kernels.
+#    load its kernels. Ubuntu's /sbin/ldconfig is a /bin/sh wrapper around
+#    ldconfig.real (it only exists for dpkg triggers, and dpkg is gone), so it
+#    is pointed at the real binary; otherwise Triton's `ldconfig -p` fails with
+#    "no such file or directory" once the shells are removed.
 RUN set -eu; \
+    if [ -x /sbin/ldconfig.real ]; then ln -sf ldconfig.real /sbin/ldconfig; fi; \
     grep -q ':65532:' /etc/group  || echo 'nonroot:x:65532:' >> /etc/group; \
     grep -q ':65532:' /etc/passwd || echo 'nonroot:x:65532:65532:nonroot:/cache:/usr/sbin/nologin' >> /etc/passwd; \
     rm -rf /vllm-workspace/examples /vllm-workspace/benchmarks; \
@@ -75,6 +79,9 @@ RUN set -eu; \
           /usr/local/bin/uv /usr/local/bin/uvx /usr/bin/uv /usr/bin/uvx; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
     rm -f /bin/sh /bin/bash /bin/dash /bin/rbash /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash
+
+# Fail the build if ldconfig can't run without a shell (exec form, no shell).
+RUN ["/sbin/ldconfig", "-p"]
 
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
