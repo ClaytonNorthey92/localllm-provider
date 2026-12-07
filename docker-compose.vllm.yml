@@ -80,6 +80,13 @@ services:
       - ${VLLM_A_GPU_UTIL:-0.84}
       - --max-model-len
       - ${VLLM_A_MAX_LEN:-8192}
+      # Single-user server: few concurrent requests and small prefill chunks
+      # keep vLLM's startup memory profile small, leaving room for the KV
+      # cache on a 24 GB GPU. Long prompts are still prefilled in chunks.
+      - --max-num-seqs
+      - ${VLLM_A_MAX_SEQS:-8}
+      - --max-num-batched-tokens
+      - ${VLLM_A_BATCH_TOKENS:-2048}
       # Text-only. Qwen3.8 is multimodal; with every modality limited to 0,
       # vLLM skips loading its vision encoder (~0.8 GB of GPU memory). Remove
       # these two lines if vllm-a serves a model without image support.
@@ -123,6 +130,10 @@ services:
       - ${VLLM_B_GPU_UTIL:-0.11}
       - --max-model-len
       - ${VLLM_B_MAX_LEN:-4096}
+      - --max-num-seqs
+      - ${VLLM_B_MAX_SEQS:-8}
+      - --max-num-batched-tokens
+      - ${VLLM_B_BATCH_TOKENS:-2048}
     mem_limit: ${VLLM_B_MEM_LIMIT:-8g}
     deploy:
       resources:
