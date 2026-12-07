@@ -23,7 +23,7 @@ concurrency:
 
 env:
   # Image versions + digests are read from .env.example by ci/smoke-test.sh.
-  MODEL: "smollm2:135m"
+  MODELS: "smollm2:135m smollm2:360m"
   OLLAMA_MEM_LIMIT: "4g"
   DISTRO: Ubuntu-24.04
   WSL_UTF8: "1"
@@ -78,6 +78,6 @@ jobs:
         # dockerd stopped between steps (it skips the install if done).
         run: |
           bash ci/wsl-install-docker.sh
-          MODEL='${{ env.MODEL }}' \
+          MODELS='${{ env.MODELS }}' \
           OLLAMA_MEM_LIMIT='${{ env.OLLAMA_MEM_LIMIT }}' \
             bash ci/smoke-test.sh

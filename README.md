@@ -1,6 +1,6 @@
 # localllm-provider
 
-Hardened home server serving `qwen3.8:27b` through [Ollama](https://ollama.com) on an NVIDIA GPU. It is reachable **only** through a Cloudflare Tunnel.
+Hardened home server serving `qwen3.8:27b` (or any set of models you choose) through [Ollama](https://ollama.com) on an NVIDIA GPU. It is reachable **only** through a Cloudflare Tunnel.
 
 ```
 Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ── cloudflared ──► ollama:11434
@@ -12,7 +12,7 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
 | Control | Where |
 |---|---|
 | Non-root (uid 65532), distroless image: no shell, no package manager, no setuid binaries | `Dockerfile` |
-| Model baked into the image, root-owned and read-only; Ollama needs no network at runtime | `Dockerfile` |
+| Models baked into the image, root-owned and read-only; Ollama needs no network at runtime | `Dockerfile` |
 | Ollama cloud features (remote `:cloud` models, web search) disabled with `OLLAMA_NO_CLOUD=1` | `Dockerfile` |
 | Read-only root filesystem, only a small `noexec` tmpfs at `/tmp` | `docker-compose.yml` |
 | All capabilities dropped, `no-new-privileges`, default seccomp, pid/memory limits | `docker-compose.yml` |
@@ -38,7 +38,11 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
    cp .env.example .env
    # versions are pinned by tag + sha256 digest; to upgrade, change both (see comments in the file)
    ```
-   Confirm the model tag exists at https://ollama.com/library before building.
+   Choose the models with `MODELS` in `.env`: one or more Ollama tags separated by spaces or commas. The default is `qwen3.8:27b`.
+   ```sh
+   MODELS=qwen3.8:27b,nomic-embed-text
+   ```
+   Confirm each tag exists at https://ollama.com/library before building. (The older single-model `MODEL=` setting still works if `MODELS` is unset.)
 
 2. **Create the tunnel.** In Cloudflare Zero Trust go to *Networks → Tunnels → Create tunnel (cloudflared)*. Add a public hostname, e.g. `llm.example.com`, with service `http://ollama:11434`. Copy the tunnel token.
 
@@ -76,7 +80,7 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
    sudo chmod 0400 secrets/tunnel_token
    ```
 
-5. **Build.** Pulling the model needs network access at build time. The image will be about 17 GB or more.
+5. **Build.** Pulling the models needs network access at build time. With the default model the image is about 17 GB or more; each extra model adds its own size. All models share one image layer, so changing `MODELS` re-pulls all of them.
    ```sh
    docker compose build
    ```
@@ -102,6 +106,8 @@ curl https://llm.example.com/api/generate \
 ```
 
 Ollama's OpenAI-compatible API is at `https://llm.example.com/v1/`.
+
+The `model` field picks any model baked into the image; `GET /api/tags` lists them. Models load into memory on first use. Loaded models stay resident (`OLLAMA_KEEP_ALIVE=-1`) until Ollama needs the memory for another one, so set `OLLAMA_MEM_LIMIT` (and GPU memory expectations) for the models you plan to use at the same time. To cap how many are loaded at once, set `OLLAMA_MAX_LOADED_MODELS` in the `ollama` service's `environment:`.
 
 ## Running on a Windows home computer
 
@@ -196,7 +202,7 @@ curl -i https://llm.example.com/api/tags
 
 ## CI
 
-Two GitHub Actions workflows build the hardened image with a small model (`smollm2:135m`), start it with the hardened compose config, send `hello` to `/api/generate`, and fail unless a non-empty response comes back. They also check the container's user, read-only rootfs, dropped capabilities, `no-new-privileges` and that no ports are published, and they test network isolation:
+Two GitHub Actions workflows build the hardened image with two small models (`smollm2:135m` and `smollm2:360m`), start it with the hardened compose config, check both appear in `/api/tags`, send `hello` to `/api/generate` for each, and fail unless each returns a non-empty response. They also check the container's user, read-only rootfs, dropped capabilities, `no-new-privileges` and that no ports are published, and they test network isolation:
 
 - the `br-llm-int` bridge has no host address;
 - the host can't reach Ollama's container IP;
@@ -222,7 +228,7 @@ bash ci/smoke-test.sh   # versions and digests come from .env.example
 
 - **GPU not detected in the distroless image:** the NVIDIA toolkit injects `libcuda` from the host, and some setups don't find it in distroless. Fallback: change the final stage to `FROM ollama/ollama:${OLLAMA_VERSION}`. Then remove `apt`/`dpkg`/`sh`/`bash`, strip setuid bits (`find / -xdev -perm /6000 -exec chmod a-s {} +`) and create a `nologin` user.
 - **Tunnel won't connect:** check `dmesg | grep tunnel-egress-drop` for blocked destinations. Cloudflare occasionally documents new edge ranges.
-- **Updating the model or Ollama:** bump `.env`, then `docker compose build --pull && docker compose up -d`.
+- **Updating the models or Ollama:** bump `.env`, then `docker compose build --pull && docker compose up -d`.
 
 ## Optional further hardening
 

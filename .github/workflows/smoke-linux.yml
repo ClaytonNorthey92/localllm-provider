@@ -1,7 +1,7 @@
 name: smoke-linux
 
-# Build the hardened Ollama image with a small model, run it with the hardened
-# compose config, and check that it answers a "hello" prompt. CPU only.
+# Build the hardened Ollama image with two small models, run it with the
+# hardened compose config, and check that each answers a "hello" prompt. CPU only.
 
 on:
   push:
@@ -18,7 +18,7 @@ concurrency:
 
 env:
   # Image versions + digests are read from .env.example by ci/smoke-test.sh.
-  MODEL: "smollm2:135m"
+  MODELS: "smollm2:135m smollm2:360m"
   OLLAMA_MEM_LIMIT: "4g"
 
 jobs:

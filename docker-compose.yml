@@ -8,7 +8,9 @@ services:
         OLLAMA_VERSION: ${OLLAMA_VERSION:?set OLLAMA_VERSION in .env}
         OLLAMA_DIGEST: ${OLLAMA_DIGEST:?set OLLAMA_DIGEST in .env}
         DISTROLESS_IMAGE: ${DISTROLESS_IMAGE:-gcr.io/distroless/cc-debian12:nonroot}
-        MODEL: ${MODEL:-qwen3.8:27b}
+        # One or more model tags, space- or comma-separated. MODEL is the
+        # old single-model name and is still honoured if MODELS is unset.
+        MODELS: ${MODELS:-${MODEL:-qwen3.8:27b}}
     image: localllm/ollama:${OLLAMA_VERSION}
     user: "65532:65532"
     read_only: true

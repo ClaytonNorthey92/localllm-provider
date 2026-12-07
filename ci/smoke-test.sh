@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Smoke test for the hardened Ollama image.
 #
-# Builds the image with a small model baked in, starts it with the hardened
-# compose config (minus the GPU reservation), checks the hardening and network
-# isolation, sends "hello" to the API and fails unless a response comes back.
+# Builds the image with small models baked in (MODELS, space- or
+# comma-separated), starts it with the hardened compose config (minus the GPU
+# reservation), checks the hardening and network isolation, checks every model
+# is listed by /api/tags, sends "hello" to each model and fails unless each
+# one replies.
 # cloudflared is started with a fake token, off the egress network, only to
 # check that it exposes no listeners to ollama.
 #
@@ -23,7 +25,9 @@ for key in OLLAMA_VERSION OLLAMA_DIGEST CLOUDFLARED_VERSION CLOUDFLARED_DIGEST; 
 done
 echo "ollama/ollama:${OLLAMA_VERSION}@${OLLAMA_DIGEST}"
 echo "cloudflare/cloudflared:${CLOUDFLARED_VERSION}@${CLOUDFLARED_DIGEST}"
-export MODEL="${MODEL:-smollm2:135m}"
+export MODELS="${MODELS:-${MODEL:-smollm2:135m smollm2:360m}}"
+read -r -a models <<<"${MODELS//,/ }"
+(( ${#models[@]} > 0 )) || { echo "::error::MODELS is empty"; exit 1; }
 export OLLAMA_MEM_LIMIT="${OLLAMA_MEM_LIMIT:-4g}"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.23.0}"
 BUSYBOX_IMAGE="${BUSYBOX_IMAGE:-busybox:1.37.0}"
@@ -70,7 +74,7 @@ if (( server_major < 28 )); then
   exit 1
 fi
 
-echo "::group::Build image (OLLAMA_VERSION=${OLLAMA_VERSION}, MODEL=${MODEL})"
+echo "::group::Build image (OLLAMA_VERSION=${OLLAMA_VERSION}, MODELS=${models[*]})"
 compose build --pull ollama
 echo "::endgroup::"
 
@@ -213,21 +217,37 @@ expect_unreachable "http://cloudflared:2000/metrics" "container:${cid}"
 compose stop cloudflared
 echo "::endgroup::"
 
-echo "::group::Inference: \"hello\""
 # Ollama publishes no ports; reach it from a throwaway container on its
 # internal network, the same way cloudflared does in production.
-payload="$(jq -nc --arg m "$MODEL" \
-  '{model: $m, prompt: "hello", stream: false, options: {num_predict: 32}}')"
-resp="$(docker run --rm --network "$NETWORK" "$CURL_IMAGE" \
-  -sS --fail-with-body --max-time 300 \
-  -H 'Content-Type: application/json' \
-  -d "$payload" http://ollama:11434/api/generate)"
-echo "$resp" | jq .
+ollama_api() { docker run --rm --network "$NETWORK" "$CURL_IMAGE" -sS --fail-with-body "$@"; }
+
+echo "::group::Check all models are baked in"
+tags="$(ollama_api --max-time 30 http://ollama:11434/api/tags)"
+echo "$tags" | jq -r '.models[].name'
+for m in "${models[@]}"; do
+  # Ollama lists an untagged name as name:latest.
+  want="$m"; [[ "${m##*/}" == *:* ]] || want="${m}:latest"
+  if ! echo "$tags" | jq -e --arg n "$want" 'any(.models[]; .name == $n)' >/dev/null; then
+    echo "::error::model ${m} is not in /api/tags"; exit 1
+  fi
+  echo "ok: ${m} present"
+done
 echo "::endgroup::"
 
-if ! echo "$resp" | jq -e '.done == true and ((.response // "") | gsub("\\s"; "") | length > 0)' >/dev/null; then
-  echo "::error::no response from model ${MODEL}"
-  exit 1
-fi
-echo "Model replied: $(echo "$resp" | jq -r .response)"
+for m in "${models[@]}"; do
+  echo "::group::Inference: \"hello\" to ${m}"
+  payload="$(jq -nc --arg m "$m" \
+    '{model: $m, prompt: "hello", stream: false, options: {num_predict: 32}}')"
+  resp="$(ollama_api --max-time 300 \
+    -H 'Content-Type: application/json' \
+    -d "$payload" http://ollama:11434/api/generate)"
+  echo "$resp" | jq .
+  echo "::endgroup::"
+
+  if ! echo "$resp" | jq -e '.done == true and ((.response // "") | gsub("\\s"; "") | length > 0)' >/dev/null; then
+    echo "::error::no response from model ${m}"
+    exit 1
+  fi
+  echo "${m} replied: $(echo "$resp" | jq -r .response)"
+done
 echo "Smoke test passed."
