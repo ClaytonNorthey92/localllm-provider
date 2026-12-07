@@ -23,7 +23,7 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
 | No published ports, no volumes, no Docker socket | `docker-compose.yml` |
 | Container logs capped at 1 MB each (`json-file`, `max-size: 1m`, `max-file: 1`) | `docker-compose.yml` |
 | Ollama only on an `internal` network with `gateway_mode_ipv4: isolated`: no route out and no host address on the bridge, so it can reach neither the internet nor the host, and the host can't reach it; only keepalive and cloudflared can | `docker-compose.yml` |
-| keepalive proxy: static Go binary (standard library only) on distroless `static`, non-root, read-only, no capabilities, on the internal network only; unit tests run in its image build | `keepalive/`, `docker-compose.yml` |
+| keepalive proxy: static Go binary (standard library only) on distroless `static`, non-root, read-only, no capabilities, on the internal network only; its unit tests run in CI, not in the image build | `keepalive/`, `docker-compose.yml` |
 | cloudflared egress limited to Cloudflare tunnel IPs (7844) + DNS; host and LAN unreachable | `firewall/tunnel-egress.sh` |
 | Authentication in front of the API | **Cloudflare Access (you must configure this)** |
 | Only inference endpoints exposed; model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`) blocked | **Cloudflare WAF rule (you must configure this)** |
@@ -215,7 +215,7 @@ Two GitHub Actions workflows build the hardened image with two small models (`sm
 - Ollama can't reach a listener on any of the host's addresses (a control first proves the listener is reachable from an ordinary container);
 - Ollama can't reach the internet, and external DNS names don't resolve from inside it (no DNS leak);
 - `OLLAMA_NO_CLOUD=1` is set;
-- the keepalive proxy runs as 65532 with a read-only rootfs, no capabilities and `no-new-privileges`, publishes no ports, and is only on the internal network. `/api/tags` through it matches Ollama's, and the `hello` requests go through it with a 100 ms padding interval. Its padding behavior is covered by Go unit tests that run during its image build;
+- the keepalive proxy runs as 65532 with a read-only rootfs, no capabilities and `no-new-privileges`, publishes no ports, and is only on the internal network. `/api/tags` through it matches Ollama's, and the `hello` requests go through it with a 100 ms padding interval. Its padding behavior is covered by the Go unit tests in `.github/workflows/keepalive-test.yml` (`ci/keepalive-test.sh`: gofmt, `go vet`, `go test -race` in the pinned `GO_IMAGE`);
 - all containers' logs are capped at 1 MB;
 - cloudflared, started with the production command line but a fake token and no egress network, listens only on its own loopback, and none of its ports are reachable from Ollama. A control first confirms its metrics server is up.
 
@@ -223,13 +223,15 @@ Two GitHub Actions workflows build the hardened image with two small models (`sm
 |---|---|---|
 | `.github/workflows/smoke-linux.yml` | `ubuntu-24.04` | Docker Engine |
 | `.github/workflows/smoke-windows-wsl2.yml` | `windows-2022` (non-blocking) | Docker Engine inside a WSL2 Ubuntu distro (Linux containers on the WSL2 backend) |
+| `.github/workflows/keepalive-test.yml` | `ubuntu-24.04` | Go unit tests for the keepalive proxy, in the pinned `GO_IMAGE` (no network) |
 
-Both run on the CPU. `ci/compose.ci.yml` removes the GPU reservation and starts cloudflared only for the listener test, with a randomly generated fake token and no egress network; all other hardening is unchanged. The Windows job relies on nested virtualization, which GitHub doesn't officially support on hosted runners.
+Both smoke tests run on the CPU. `ci/compose.ci.yml` removes the GPU reservation and starts cloudflared only for the listener test, with a randomly generated fake token and no egress network; all other hardening is unchanged. The Windows job relies on nested virtualization, which GitHub doesn't officially support on hosted runners.
 
 Run the same test locally with Docker Engine:
 
 ```sh
-bash ci/smoke-test.sh   # versions and digests come from .env.example
+bash ci/smoke-test.sh      # versions and digests come from .env.example
+bash ci/keepalive-test.sh  # keepalive proxy unit tests
 ```
 
 ## Troubleshooting
