@@ -4,7 +4,8 @@
 # Builds the image with small models baked in (MODELS, space- or
 # comma-separated), starts it with the hardened compose config (minus the GPU
 # reservation), checks the hardening and network isolation, checks every model
-# is listed by /api/tags, sends "hello" to each model and fails unless each
+# is listed by /api/tags, runs the preload service and checks every model is
+# loaded (/api/ps), sends "hello" to each model and fails unless each
 # one replies.
 # cloudflared is started with a fake token, off the egress network, only to
 # check that it exposes no listeners to ollama.
@@ -68,6 +69,17 @@ expect_unreachable() {
   echo "ok: ${url} unreachable from ${net}"
 }
 
+# Fail unless container $1 ($2 = name for messages) logs to json-file capped at 1 MB.
+expect_log_cap() {
+  local cid=$1 name=$2 cfg
+  cfg="$(docker inspect -f '{{json .HostConfig.LogConfig}}' "$cid")"
+  echo "${name} log config: ${cfg}"
+  if ! echo "$cfg" | jq -e '.Type == "json-file" and .Config["max-size"] == "1m" and .Config["max-file"] == "1"' >/dev/null; then
+    echo "::error::${name} logs are not capped at 1 MB (want json-file, max-size=1m, max-file=1)"; exit 1
+  fi
+  echo "ok: ${name} logs capped at 1 MB"
+}
+
 server_major="$(docker version -f '{{.Server.Version}}' | cut -d. -f1)"
 if (( server_major < 28 )); then
   echo "::error::Docker Engine >= 28 required for gateway_mode_ipv4=isolated (have $(docker version -f '{{.Server.Version}}'))"
@@ -75,7 +87,7 @@ if (( server_major < 28 )); then
 fi
 
 echo "::group::Build image (OLLAMA_VERSION=${OLLAMA_VERSION}, MODELS=${models[*]})"
-compose build --pull ollama
+compose build --pull ollama preload
 echo "::endgroup::"
 
 echo "::group::Start ollama"
@@ -102,6 +114,7 @@ if ! docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | grep
   echo "::error::OLLAMA_NO_CLOUD=1 not set (cloud features enabled)"; exit 1
 fi
 echo "ok: OLLAMA_NO_CLOUD=1"
+expect_log_cap "$cid" ollama
 echo "::endgroup::"
 
 echo "::group::Check network isolation"
@@ -161,6 +174,7 @@ echo "::group::Check cloudflared exposes nothing to ollama"
 # Same command line as production, fake token, no egress network.
 compose up -d --no-deps cloudflared
 cf_cid="$(compose ps -q cloudflared)"
+expect_log_cap "$cf_cid" cloudflared
 # Control: wait until cloudflared's metrics server answers on its own loopback,
 # so the checks below run against a live process with its listeners open.
 metrics_up=0
@@ -231,6 +245,24 @@ for m in "${models[@]}"; do
     echo "::error::model ${m} is not in /api/tags"; exit 1
   fi
   echo "ok: ${m} present"
+done
+echo "::endgroup::"
+
+echo "::group::Preload all models into memory"
+# Same one-shot service production runs before cloudflared starts.
+compose up --no-deps --exit-code-from preload preload
+preload_cid="$(compose ps -a -q preload)"
+preload_rc="$(docker inspect -f '{{.State.ExitCode}}' "$preload_cid")"
+[[ "$preload_rc" == "0" ]] || { echo "::error::preload exited with ${preload_rc}"; exit 1; }
+expect_log_cap "$preload_cid" preload
+loaded="$(ollama_api --max-time 30 http://ollama:11434/api/ps)"
+echo "$loaded" | jq -r '.models[] | "\(.name) expires_at=\(.expires_at)"'
+for m in "${models[@]}"; do
+  want="$m"; [[ "${m##*/}" == *:* ]] || want="${m}:latest"
+  if ! echo "$loaded" | jq -e --arg n "$want" 'any(.models[]; .name == $n)' >/dev/null; then
+    echo "::error::model ${m} is not loaded after preload (/api/ps)"; exit 1
+  fi
+  echo "ok: ${m} loaded"
 done
 echo "::endgroup::"
 
