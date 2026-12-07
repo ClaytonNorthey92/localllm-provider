@@ -8,8 +8,9 @@
 # egress firewall applies unchanged, and the two stacks cannot run at the same
 # time: `docker compose down` the Ollama one first.
 #
-# By default it serves two models on one GPU: vllm-a (Qwen3.8 27B) and
-# vllm-b (Qwen3 1.7B), named like their Ollama tags (qwen3.8:27b, qwen3:1.7b).
+# By default it serves two 4-bit models on one 24 GB GPU: vllm-a (Qwen3.8 27B
+# INT4) and vllm-b (Qwen3 1.7B W4A16), named like their Ollama tags
+# (qwen3.8:27b, qwen3:1.7b).
 # To serve another model, copy the vllm-b service, set its variables in .env
 # and add it to KEEPALIVE_ROUTES. To serve just one, delete vllm-b and its
 # keepalive entries. ci/vllm-config-check.sh fails if a vllm-* service is
@@ -76,10 +77,15 @@ services:
       - --served-model-name
       - ${VLLM_A_NAME:?set VLLM_A_NAME in .env}
       - --gpu-memory-utilization
-      - ${VLLM_A_GPU_UTIL:-0.80}
+      - ${VLLM_A_GPU_UTIL:-0.84}
       - --max-model-len
-      - ${VLLM_A_MAX_LEN:-16384}
-    mem_limit: ${VLLM_A_MEM_LIMIT:-40g}
+      - ${VLLM_A_MAX_LEN:-8192}
+      # Text-only. Qwen3.8 is multimodal; with every modality limited to 0,
+      # vLLM skips loading its vision encoder (~0.8 GB of GPU memory). Remove
+      # these two lines if vllm-a serves a model without image support.
+      - --limit-mm-per-prompt
+      - '{"image":0,"video":0}'
+    mem_limit: ${VLLM_A_MEM_LIMIT:-32g}
     deploy:
       resources:
         reservations:
@@ -114,10 +120,10 @@ services:
       - --served-model-name
       - ${VLLM_B_NAME:?set VLLM_B_NAME in .env}
       - --gpu-memory-utilization
-      - ${VLLM_B_GPU_UTIL:-0.12}
+      - ${VLLM_B_GPU_UTIL:-0.11}
       - --max-model-len
-      - ${VLLM_B_MAX_LEN:-8192}
-    mem_limit: ${VLLM_B_MEM_LIMIT:-16g}
+      - ${VLLM_B_MAX_LEN:-4096}
+    mem_limit: ${VLLM_B_MEM_LIMIT:-8g}
     deploy:
       resources:
         reservations:
