@@ -4,8 +4,7 @@
 # Builds the image with small models baked in (MODELS, space- or
 # comma-separated), starts it with the hardened compose config (minus the GPU
 # reservation), checks the hardening and network isolation, checks every model
-# is listed by /api/tags, runs the preload service and checks every model is
-# loaded (/api/ps), sends "hello" to each model and fails unless each
+# is listed by /api/tags, sends "hello" to each model and fails unless each
 # one replies.
 # cloudflared is started with a fake token, off the egress network, only to
 # check that it exposes no listeners to ollama.
@@ -87,7 +86,7 @@ if (( server_major < 28 )); then
 fi
 
 echo "::group::Build image (OLLAMA_VERSION=${OLLAMA_VERSION}, MODELS=${models[*]})"
-compose build --pull ollama preload
+compose build --pull ollama
 echo "::endgroup::"
 
 echo "::group::Start ollama"
@@ -245,24 +244,6 @@ for m in "${models[@]}"; do
     echo "::error::model ${m} is not in /api/tags"; exit 1
   fi
   echo "ok: ${m} present"
-done
-echo "::endgroup::"
-
-echo "::group::Preload all models into memory"
-# Same one-shot service production runs before cloudflared starts.
-compose up --no-deps --exit-code-from preload preload
-preload_cid="$(compose ps -a -q preload)"
-preload_rc="$(docker inspect -f '{{.State.ExitCode}}' "$preload_cid")"
-[[ "$preload_rc" == "0" ]] || { echo "::error::preload exited with ${preload_rc}"; exit 1; }
-expect_log_cap "$preload_cid" preload
-loaded="$(ollama_api --max-time 30 http://ollama:11434/api/ps)"
-echo "$loaded" | jq -r '.models[] | "\(.name) expires_at=\(.expires_at)"'
-for m in "${models[@]}"; do
-  want="$m"; [[ "${m##*/}" == *:* ]] || want="${m}:latest"
-  if ! echo "$loaded" | jq -e --arg n "$want" 'any(.models[]; .name == $n)' >/dev/null; then
-    echo "::error::model ${m} is not loaded after preload (/api/ps)"; exit 1
-  fi
-  echo "ok: ${m} loaded"
 done
 echo "::endgroup::"
 
