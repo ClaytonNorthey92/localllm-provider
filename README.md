@@ -120,8 +120,8 @@ The `model` field picks any model baked into the image; `GET /api/tags` lists th
 `docker-compose.vllm.yml` runs the same stack with [vLLM](https://docs.vllm.ai) instead of Ollama. The keepalive proxy, cloudflared, networks, firewall and tunnel hostname (`http://keepalive:8080`) are all the same. vLLM serves one model per server process, so each model gets its own container and image, and keepalive routes each request by its `model` field:
 
 ```
-cloudflared ──► keepalive:8080 ──(route by "model")──► vllm-a:8000   qwen3.8:27b  (Qwen/Qwen3.8-27B-FP8)
-                                                  └──► vllm-b:8000   qwen3:1.7b   (Qwen/Qwen3-1.7B)
+cloudflared ──► keepalive:8080 ──(route by "model")──► vllm-a:8000   qwen3.8:27b  (RedHatAI/Qwen3.8-27B-INT4)
+                                                  └──► vllm-b:8000   qwen3:1.7b   (RedHatAI/Qwen3-1.7B-quantized.w4a16)
 ```
 
 By default it serves these two models, under the same names as their Ollama tags, so clients work unchanged against either stack.
@@ -150,7 +150,7 @@ Follow [Setup](#setup) above, with these changes:
    - `VLLM_A_NAME`: what clients send as `"model"`.
    - `VLLM_A_GPU`, `VLLM_A_GPU_UTIL`, `VLLM_A_MAX_LEN` and `VLLM_A_MEM_LIMIT`: GPU and memory settings.
 
-   The defaults are `vllm-a` = `Qwen/Qwen3.8-27B-FP8` (`qwen3.8:27b`, about 31 GB of weights) and `vllm-b` = `Qwen/Qwen3-1.7B` (`qwen3:1.7b`, about 4 GB). Both share GPU 0, with `VLLM_A_GPU_UTIL=0.80` and `VLLM_B_GPU_UTIL=0.12`, so the default needs a GPU with 48 GB or more. On a smaller GPU, either put `vllm-b` on a second GPU (`VLLM_B_GPU=1`), or choose smaller models. The pinned vLLM image needs an NVIDIA driver with CUDA 13 support (580 or newer).
+   The defaults are 4-bit builds (INT4 weights, 16-bit activations) that fit together on one 24 GB GPU: `vllm-a` = `RedHatAI/Qwen3.8-27B-INT4` (`qwen3.8:27b`, about 19.5 GB of weights, 8k context) and `vllm-b` = `RedHatAI/Qwen3-1.7B-quantized.w4a16` (`qwen3:1.7b`, about 2 GB, 4k context). Both share GPU 0, with `VLLM_A_GPU_UTIL=0.84` and `VLLM_B_GPU_UTIL=0.11`. `vllm-a` runs text-only (`--limit-mm-per-prompt`), so the model's vision encoder isn't loaded. If startup fails with no room for the KV cache, lower `VLLM_A_MAX_LEN`, or lower `VLLM_A_GPU_UTIL` to 0.82 if a desktop also uses the GPU. For more context, put `vllm-b` on a second GPU (`VLLM_B_GPU=1`) and raise `VLLM_A_GPU_UTIL` and `VLLM_A_MAX_LEN`. The 4-bit kernels need an Ampere (RTX 30xx) or newer GPU. The pinned vLLM image needs an NVIDIA driver with CUDA 13 support (580 or newer).
 
    For a **gated model**, store your Hugging Face token and point `HF_TOKEN_FILE` at it. It's passed to the build as a BuildKit secret and is never stored in the image:
    ```sh
@@ -193,7 +193,7 @@ Use `"model":"qwen3:1.7b"` for the small model. `GET /v1/models` lists the model
 
 ### Changing the models
 
-- **Swap a model:** change its `VLLM_<X>_MODEL`, `_REVISION` and `_NAME` in `.env`, then rebuild.
+- **Swap a model:** change its `VLLM_<X>_MODEL`, `_REVISION` and `_NAME` in `.env`, then rebuild. If `vllm-a` gets a model without image support, delete the `--limit-mm-per-prompt` lines from its `command`.
 - **Add a model:**
   1. Copy the `vllm-b` service in `docker-compose.vllm.yml` as `vllm-c`, changing `VLLM_B_` to `VLLM_C_` and the image suffix `-b` to `-c`.
   2. Add `vllm-c` to keepalive's `depends_on`.
