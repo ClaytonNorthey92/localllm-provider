@@ -3,9 +3,13 @@
 Hardened home server serving `qwen3.8:27b` (or any set of models you choose) through [Ollama](https://ollama.com) on an NVIDIA GPU. It is reachable **only** through a Cloudflare Tunnel.
 
 ```
-Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ── cloudflared ──► ollama:11434
-                                          [br-tunnel: firewalled]   [br-llm-int: no internet]
+Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ── cloudflared ──► keepalive:8080 ──► ollama:11434
+                                          [br-tunnel: firewalled]   [br-llm-int: no internet ─────────────────]
 ```
+
+`keepalive` is a small reverse proxy (`keepalive/`). Cloudflare returns a 524 when the origin sends nothing for about 100s, and a non-streaming request to a large model can be silent for longer than that. If a non-streaming inference request has had no response after `KEEPALIVE_INTERVAL` (default 20s), the proxy sends `200 OK` with a JSON content type, then a single space every interval until Ollama's real body arrives. Leading whitespace is valid JSON, so clients parse the response normally. Streaming requests and all other endpoints pass through unchanged.
+
+> **Trade-off:** once padding has started, the status code has already been sent. An Ollama error on a slow request (unknown model, out of memory) reaches the client as `200` with an `{"error": ...}` body. The real status is in the `X-Upstream-Status` HTTP trailer and in `docker compose logs keepalive`. Fast responses keep their real status code.
 
 ## Security model
 
@@ -18,7 +22,8 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
 | All capabilities dropped, `no-new-privileges`, default seccomp, pid/memory limits | `docker-compose.yml` |
 | No published ports, no volumes, no Docker socket | `docker-compose.yml` |
 | Container logs capped at 1 MB each (`json-file`, `max-size: 1m`, `max-file: 1`) | `docker-compose.yml` |
-| Ollama only on an `internal` network with `gateway_mode_ipv4: isolated`: no route out and no host address on the bridge, so it can reach neither the internet nor the host, and the host can't reach it; only cloudflared can | `docker-compose.yml` |
+| Ollama only on an `internal` network with `gateway_mode_ipv4: isolated`: no route out and no host address on the bridge, so it can reach neither the internet nor the host, and the host can't reach it; only keepalive and cloudflared can | `docker-compose.yml` |
+| keepalive proxy: static Go binary (standard library only) on distroless `static`, non-root, read-only, no capabilities, on the internal network only; unit tests run in its image build | `keepalive/`, `docker-compose.yml` |
 | cloudflared egress limited to Cloudflare tunnel IPs (7844) + DNS; host and LAN unreachable | `firewall/tunnel-egress.sh` |
 | Authentication in front of the API | **Cloudflare Access (you must configure this)** |
 | Only inference endpoints exposed; model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`) blocked | **Cloudflare WAF rule (you must configure this)** |
@@ -45,7 +50,7 @@ Internet ──► Cloudflare edge + Access ◄── outbound-only tunnel ─�
    ```
    Confirm each tag exists at https://ollama.com/library before building. (The older single-model `MODEL=` setting still works if `MODELS` is unset.)
 
-2. **Create the tunnel.** In Cloudflare Zero Trust go to *Networks → Tunnels → Create tunnel (cloudflared)*. Add a public hostname, e.g. `llm.example.com`, with service `http://ollama:11434`. Copy the tunnel token.
+2. **Create the tunnel.** In Cloudflare Zero Trust go to *Networks → Tunnels → Create tunnel (cloudflared)*. Add a public hostname, e.g. `llm.example.com`, with service `http://keepalive:8080` (the keep-alive proxy in front of Ollama). Copy the tunnel token. If you set up the hostname before the proxy existed, change its service from `http://ollama:11434` to `http://keepalive:8080`.
 
 3. **Protect the hostname with Access.** Go to *Access → Applications → Self-hosted*, select `llm.example.com`, and add a policy. For API clients, create a *Service Token* and use a `Service Auth` policy.
 
@@ -210,7 +215,8 @@ Two GitHub Actions workflows build the hardened image with two small models (`sm
 - Ollama can't reach a listener on any of the host's addresses (a control first proves the listener is reachable from an ordinary container);
 - Ollama can't reach the internet, and external DNS names don't resolve from inside it (no DNS leak);
 - `OLLAMA_NO_CLOUD=1` is set;
-- both containers' logs are capped at 1 MB;
+- the keepalive proxy runs as 65532 with a read-only rootfs, no capabilities and `no-new-privileges`, publishes no ports, and is only on the internal network. `/api/tags` through it matches Ollama's, and the `hello` requests go through it with a 100 ms padding interval. Its padding behavior is covered by Go unit tests that run during its image build;
+- all containers' logs are capped at 1 MB;
 - cloudflared, started with the production command line but a fake token and no egress network, listens only on its own loopback, and none of its ports are reachable from Ollama. A control first confirms its metrics server is up.
 
 | Workflow | Runner | Docker |
@@ -230,6 +236,8 @@ bash ci/smoke-test.sh   # versions and digests come from .env.example
 
 - **GPU not detected in the distroless image:** the NVIDIA toolkit injects `libcuda` from the host, and some setups don't find it in distroless. Fallback: change the final stage to `FROM ollama/ollama:${OLLAMA_VERSION}`. Then remove `apt`/`dpkg`/`sh`/`bash`, strip setuid bits (`find / -xdev -perm /6000 -exec chmod a-s {} +`) and create a `nologin` user.
 - **Tunnel won't connect:** check `dmesg | grep tunnel-egress-drop` for blocked destinations. Cloudflare occasionally documents new edge ranges.
+- **Requests fail after about 100s (524), or cloudflared logs `Incoming request ended abruptly: context canceled`:** check that the tunnel hostname's service is `http://keepalive:8080`, not `http://ollama:11434`. `docker compose logs keepalive` shows a `padded ...` line for each request that needed padding. If the client receives every space at once at the end, something is buffering the response: Cloudflare compression is turned off with `Cache-Control: no-transform`, but a proxy on the client's side can still buffer. With a streaming client (`"stream": true`), this proxy isn't needed.
+- **A slow request returned 200 with an `{"error": ...}` body:** this is expected once padding has started (see the trade-off above). The real status is in the `X-Upstream-Status` trailer and in the keepalive logs.
 - **Updating the models or Ollama:** bump `.env`, then `docker compose build --pull && docker compose up -d`.
 
 ## Optional further hardening
