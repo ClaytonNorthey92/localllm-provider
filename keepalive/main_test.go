@@ -193,11 +193,21 @@ func TestStreamedChunksAreFlushedImmediately(t *testing.T) {
 
 func TestClientCancelReachesUpstream(t *testing.T) {
 	canceled := make(chan struct{})
+	testDone := make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-		close(canceled)
+		// Read the body like a real server does: net/http only watches for
+		// the client going away (and cancels r.Context()) once the request
+		// body has been read to EOF.
+		io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-testDone: // don't block up.Close if the test already failed
+		}
 	}))
 	t.Cleanup(up.Close)
+	// Cleanups run last-in first-out: release the handler before up.Close.
+	t.Cleanup(func() { close(testDone) })
 	px := proxyTo(t, up.URL)
 
 	ctx, cancel := context.WithCancel(context.Background())
